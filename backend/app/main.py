@@ -1,6 +1,6 @@
 """
 Crypto Trading Web Platform - Main FastAPI Application
-TradingView benzeri profesyonel kripto para ticaret arayüzü
+Professional cryptocurrency trading interface with quantitative algorithms
 """
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -19,6 +19,7 @@ from app.core.logging import setup_logging
 from app.api.routes import router
 from app.websocket.manager import WebSocketManager
 from app.services.market_data import MarketDataService
+from app.services.binance_ws import binance_ws, BinanceWebSocketService
 from app.trading.amd_detector import AMDDetector
 from app.services.exchange_manager import ExchangeManager
 
@@ -31,19 +32,19 @@ app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
     description="""
-    🚀 **Crypto Trading Web Platform**
+    **Professional Crypto Trading Platform**
     
-    TradingView benzeri profesyonel kripto para ticaret arayüzü.
-    AMD (Accumulation, Manipulation, Distribution) algoritması ve 
-    Smart Money Concepts ile gelişmiş teknik analiz.
+    Advanced quantitative trading interface with real-time Binance WebSocket 
+    data streaming, market microstructure analysis, and ML-based predictions.
     
-    ## Özellikler
+    ## Features
     
-    * 📊 **Real-time Charts** - TradingView benzeri grafikler
-    * 🤖 **AMD Algorithm** - Smart Money Concepts tespiti  
-    * 💹 **Multi-Exchange** - Binance, Coinbase, Bybit desteği
-    * 🛡️ **Risk Management** - Gelişmiş risk yönetimi araçları
-    * ⚡ **WebSocket** - Canlı veri akışı
+    * **Real-time Price Streaming** - Binance WebSocket (no API key required)
+    * **Quantitative Algorithms** - OFI, statistical arbitrage, signal processing
+    * **ML Predictions** - Transformer-based price forecasting
+    * **Sentiment Analysis** - Multi-source market sentiment tracking
+    * **AMD Algorithm** - Smart Money Concepts detection
+    * **Professional Backtesting** - Comprehensive performance metrics
     """,
     docs_url="/docs",
     redoc_url="/redoc",
@@ -70,39 +71,50 @@ exchange_manager = ExchangeManager()
 @app.on_event("startup")
 async def startup_event():
     """Application startup tasks"""
-    logger.info(f"🚀 Starting {settings.APP_NAME} v{settings.APP_VERSION}")
+    logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION}")
 
     try:
-        # Initialize exchange connections
-        await exchange_manager.initialize()
+        # Start Binance WebSocket real-time price streaming (no API key needed)
+        await binance_ws.start()
+        logger.info("Binance WebSocket price streaming started")
 
-        # Start market data streaming
-        await market_service.start_streaming()
+        # Initialize exchange connections (optional, needs API keys)
+        try:
+            await exchange_manager.initialize()
+        except Exception as e:
+            logger.warning(f"Exchange manager init skipped (no API keys): {e}")
+
+        # Start market data polling service (fallback)
+        try:
+            await market_service.start_streaming()
+        except Exception as e:
+            logger.warning(f"Market data polling skipped: {e}")
 
         # Initialize AMD detector
         amd_detector.initialize()
 
-        logger.info("✅ All services started successfully")
+        logger.info("All services started successfully")
 
     except Exception as e:
-        logger.error(f"❌ Startup error: {str(e)}")
+        logger.error(f"Startup error: {str(e)}")
         raise
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     """Application shutdown cleanup"""
-    logger.info("🛑 Shutting down application...")
+    logger.info("Shutting down application...")
 
     try:
+        await binance_ws.stop()
         await market_service.stop_streaming()
         await exchange_manager.close_connections()
         await websocket_manager.disconnect_all()
 
-        logger.info("✅ Clean shutdown completed")
+        logger.info("Clean shutdown completed")
 
     except Exception as e:
-        logger.error(f"❌ Shutdown error: {str(e)}")
+        logger.error(f"Shutdown error: {str(e)}")
 
 
 # Include API routes
@@ -117,7 +129,7 @@ async def root():
     <!DOCTYPE html>
     <html>
     <head>
-        <title>Crypto Trading Web Platform</title>
+        <title>Professional Crypto Trading Platform</title>
         <style>
             body { font-family: Arial, sans-serif; margin: 40px; background: #1a1a1a; color: #ffffff; }
             .container { max-width: 800px; margin: 0 auto; text-align: center; }
@@ -134,32 +146,33 @@ async def root():
     </head>
     <body>
         <div class="container">
-            <h1 class="header">🚀 Crypto Trading Web Platform</h1>
-            <p class="subtitle">TradingView benzeri profesyonel kripto ticaret arayüzü</p>
+            <h1 class="header">Professional Crypto Trading Platform</h1>
+            <p class="subtitle">Advanced quantitative trading with real-time Binance WebSocket streaming</p>
             
             <div class="feature">
-                <h3>📊 Gelişmiş Teknik Analiz</h3>
-                <p>AMD algoritması ve Smart Money Concepts ile piyasa analizi</p>
+                <h3>Real-time Price Streaming</h3>
+                <p>Live prices from Binance WebSocket - no API key required</p>
             </div>
             
             <div class="feature">
-                <h3>⚡ Real-time Trading</h3>
-                <p>WebSocket ile canlı veri akışı ve anında işlem yapma</p>
+                <h3>Quantitative Algorithms</h3>
+                <p>Market microstructure, statistical arbitrage, ML predictions</p>
             </div>
             
             <div class="feature">
-                <h3>🛡️ Risk Yönetimi</h3>
-                <p>Gelişmiş risk kontrol araçları ve güvenlik protokolleri</p>
+                <h3>Sentiment Analysis</h3>
+                <p>Multi-source market sentiment tracking and Fear/Greed Index</p>
             </div>
             
             <div class="links">
-                <a href="/docs" class="link">📚 API Documentation</a>
-                <a href="/redoc" class="link">📖 ReDoc</a>
-                <a href="http://localhost:3000" class="link">🖥️ Web Interface</a>
+                <a href="/docs" class="link">API Documentation</a>
+                <a href="/redoc" class="link">ReDoc</a>
+                <a href="/api/v1/prices/live" class="link">Live Prices</a>
+                <a href="http://localhost:3000" class="link">Web Interface</a>
             </div>
             
             <div class="status">
-                <p>Server Status: <span class="online">🟢 Online</span></p>
+                <p>Server Status: <span class="online">Online</span></p>
                 <p>Version: """
         + settings.APP_VERSION
         + """</p>
@@ -218,23 +231,166 @@ async def websocket_endpoint(websocket: WebSocket):
         )
 
 
+# ─── Real-time Price Endpoints (Binance WebSocket) ────────────────
+
+
+@app.get("/api/v1/prices/live")
+async def get_live_prices():
+    """Get all live prices from Binance WebSocket stream"""
+    tickers = binance_ws.get_all_tickers()
+
+    prices = {}
+    for symbol, ticker in tickers.items():
+        readable = binance_ws.format_symbol(symbol)
+        prices[readable] = {
+            "price": ticker.price,
+            "bid": ticker.bid_price,
+            "ask": ticker.ask_price,
+            "change_24h": ticker.change_24h,
+            "change_24h_pct": ticker.change_24h_percent,
+            "volume_24h": ticker.volume_24h,
+            "high_24h": ticker.high_24h,
+            "low_24h": ticker.low_24h,
+            "trades_count": ticker.trades_count,
+            "timestamp": ticker.timestamp.isoformat(),
+        }
+
+    return {
+        "status": "success",
+        "source": "binance_websocket",
+        "count": len(prices),
+        "data": prices,
+        "timestamp": datetime.now().isoformat(),
+    }
+
+
+@app.get("/api/v1/prices/live/{symbol}")
+async def get_live_price(symbol: str):
+    """Get live price for a specific symbol (e.g., BTC/USDT or btcusdt)"""
+    ticker = binance_ws.get_ticker(symbol)
+
+    if not ticker:
+        return {
+            "status": "error",
+            "message": f"No data for {symbol}. Available: {list(binance_ws.tickers.keys())}",
+        }
+
+    readable = binance_ws.format_symbol(ticker.symbol)
+    return {
+        "status": "success",
+        "source": "binance_websocket",
+        "data": {
+            "symbol": readable,
+            "price": ticker.price,
+            "bid": ticker.bid_price,
+            "ask": ticker.ask_price,
+            "spread": round(ticker.ask_price - ticker.bid_price, 8),
+            "change_24h": ticker.change_24h,
+            "change_24h_pct": ticker.change_24h_percent,
+            "volume_24h": ticker.volume_24h,
+            "quote_volume_24h": ticker.quote_volume_24h,
+            "high_24h": ticker.high_24h,
+            "low_24h": ticker.low_24h,
+            "open_24h": ticker.open_24h,
+            "trades_count": ticker.trades_count,
+            "timestamp": ticker.timestamp.isoformat(),
+        },
+    }
+
+
+@app.get("/api/v1/prices/klines/{symbol}")
+async def get_klines(symbol: str, interval: str = "1h", limit: int = 500):
+    """Get historical kline/candlestick data from Binance (no API key required)"""
+    klines = await binance_ws.fetch_historical_klines(symbol, interval, limit)
+
+    if not klines:
+        return {"status": "error", "message": f"Failed to fetch klines for {symbol}"}
+
+    return {
+        "status": "success",
+        "source": "binance_rest",
+        "symbol": symbol,
+        "interval": interval,
+        "count": len(klines),
+        "data": klines,
+    }
+
+
+@app.get("/api/v1/prices/orderbook/{symbol}")
+async def get_live_orderbook(symbol: str, limit: int = 20):
+    """Get order book snapshot from Binance (no API key required)"""
+    orderbook = await binance_ws.fetch_orderbook_snapshot(symbol, limit)
+
+    if not orderbook:
+        return {"status": "error", "message": f"Failed to fetch orderbook for {symbol}"}
+
+    return {
+        "status": "success",
+        "source": "binance_rest",
+        "data": {
+            "symbol": binance_ws.format_symbol(orderbook.symbol),
+            "bids": orderbook.bids[:limit],
+            "asks": orderbook.asks[:limit],
+            "spread": round(orderbook.asks[0][0] - orderbook.bids[0][0], 8)
+            if orderbook.bids and orderbook.asks
+            else 0,
+            "last_update_id": orderbook.last_update_id,
+            "timestamp": orderbook.timestamp.isoformat(),
+        },
+    }
+
+
+@app.get("/api/v1/prices/trades/{symbol}")
+async def get_recent_trades(symbol: str, limit: int = 50):
+    """Get recent trades from Binance WebSocket stream"""
+    trades = binance_ws.get_recent_trades(symbol, limit)
+
+    return {
+        "status": "success",
+        "source": "binance_websocket",
+        "count": len(trades),
+        "data": [
+            {
+                "price": t.price,
+                "quantity": t.quantity,
+                "side": "sell" if t.is_buyer_maker else "buy",
+                "trade_id": t.trade_id,
+                "timestamp": t.timestamp.isoformat(),
+            }
+            for t in trades
+        ],
+    }
+
+
+@app.get("/api/v1/prices/stream-status")
+async def get_stream_status():
+    """Get Binance WebSocket stream status and statistics"""
+    return {
+        "status": "success",
+        "data": binance_ws.get_stats(),
+        "timestamp": datetime.now().isoformat(),
+    }
+
+
 @app.get("/health")
 async def health_check():
     """Health check endpoint"""
     try:
-        # Check database connection
-        # Check exchange connections
-        # Check market data service
+        ws_stats = binance_ws.get_stats()
 
         return {
             "status": "healthy",
             "timestamp": datetime.now().isoformat(),
             "version": settings.APP_VERSION,
             "services": {
-                "market_data": "online",
-                "exchanges": "connected",
+                "binance_websocket": {
+                    "status": "streaming" if ws_stats["running"] else "stopped",
+                    "symbols": ws_stats["subscribed_symbols"],
+                    "cached_tickers": ws_stats["cached_tickers"],
+                    "messages_received": ws_stats["messages_received"],
+                },
                 "amd_detector": "active",
-                "websockets": f"{len(websocket_manager.active_connections)} connections",
+                "client_websockets": f"{len(websocket_manager.active_connections)} connections",
             },
         }
 
