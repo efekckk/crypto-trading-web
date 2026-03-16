@@ -1,5 +1,18 @@
 import React, { useState, useEffect } from 'react'
-import { Box, Grid, Paper, Typography, IconButton, Select, MenuItem, FormControl, Chip } from '@mui/material'
+import { 
+  Box, 
+  Grid, 
+  Paper, 
+  Typography, 
+  IconButton, 
+  Select, 
+  MenuItem, 
+  FormControl, 
+  Chip,
+  Tabs,
+  Tab,
+  Fab,
+} from '@mui/material'
 import { Responsive, WidthProvider } from 'react-grid-layout'
 import { 
   TrendingUp, 
@@ -7,7 +20,10 @@ import {
   SwapHoriz, 
   Settings,
   Fullscreen,
-  FullscreenExit 
+  FullscreenExit,
+  Analytics,
+  Psychology,
+  Timeline,
 } from '@mui/icons-material'
 
 import TradingChart from './TradingChart'
@@ -17,6 +33,9 @@ import TradingPanel from './TradingPanel'
 import PositionsPanel from './PositionsPanel'
 import AMDIndicator from './AMDIndicator'
 import RealTimePrices from './RealTimePrices'
+import QuantitativePanel from './QuantitativePanel'
+import MarketMicrostructureChart from './MarketMicrostructureChart'
+import PairsTradingPanel from './PairsTradingPanel'
 
 import { useMarketData } from '../hooks/useMarketData'
 import { useWebSocket } from '../hooks/useWebSocket'
@@ -66,6 +85,7 @@ const TradingDashboard: React.FC = () => {
   const [selectedSymbol, setSelectedSymbol] = useState('BTC/USDT')
   const [timeframe, setTimeframe] = useState('1h')
   const [fullscreenPanel, setFullscreenPanel] = useState<string | null>(null)
+  const [activeTab, setActiveTab] = useState(0)
   
   const { tickers, isConnected } = useMarketData()
   const { lastMessage, sendMessage } = useWebSocket()
@@ -101,6 +121,10 @@ const TradingDashboard: React.FC = () => {
 
   const toggleFullscreen = (panelId: string) => {
     setFullscreenPanel(fullscreenPanel === panelId ? null : panelId)
+  }
+
+  const handleTabChange = (event: React.SyntheticEvent, newValue: number) => {
+    setActiveTab(newValue)
   }
 
   const renderPanel = (panelId: string, children: React.ReactNode, title: string) => (
@@ -217,7 +241,7 @@ const TradingDashboard: React.FC = () => {
       >
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
           <Typography variant="h6" sx={{ color: '#ffffff', fontWeight: 600 }}>
-            📊 Trading Dashboard
+            📊 Trading Platform
           </Typography>
           
           <Chip
@@ -266,82 +290,160 @@ const TradingDashboard: React.FC = () => {
         </Box>
       </Box>
 
-      {/* Responsive Grid Layout */}
-      <ResponsiveGridLayout
-        className="layout"
-        layouts={layouts}
-        breakpoints={{ lg: 1200, md: 996, sm: 768, xs: 480, xxs: 0 }}
-        cols={{ lg: 12, md: 10, sm: 6, xs: 4, xxs: 2 }}
-        rowHeight={30}
-        margin={[8, 8]}
-        containerPadding={[0, 0]}
-        isDraggable={true}
-        isResizable={true}
-        useCSSTransforms={true}
+      {/* Navigation Tabs */}
+      <Box sx={{ borderBottom: 1, borderColor: '#2a3441', mb: 2 }}>
+        <Tabs 
+          value={activeTab} 
+          onChange={handleTabChange}
+          textColor="primary"
+          indicatorColor="primary"
+          sx={{
+            '& .MuiTab-root': { 
+              color: '#b3b3b3',
+              '&.Mui-selected': { color: '#64b5f6' }
+            }
+          }}
+        >
+          <Tab 
+            label="Trading Dashboard" 
+            icon={<TrendingUp />}
+            iconPosition="start"
+          />
+          <Tab 
+            label="Quantitative Analysis" 
+            icon={<Analytics />}
+            iconPosition="start"
+          />
+          <Tab 
+            label="Market Microstructure" 
+            icon={<Timeline />}
+            iconPosition="start"
+          />
+          <Tab 
+            label="Statistical Arbitrage" 
+            icon={<SwapHoriz />}
+            iconPosition="start"
+          />
+        </Tabs>
+      </Box>
+
+      {/* Tab Content */}
+      {activeTab === 0 && (
+        /* Responsive Grid Layout for Trading Dashboard */
+        <ResponsiveGridLayout
+          className="layout"
+          layouts={layouts}
+          breakpoints={{ lg: 1200, md: 996, sm: 768, xs: 480, xxs: 0 }}
+          cols={{ lg: 12, md: 10, sm: 6, xs: 4, xxs: 2 }}
+          rowHeight={30}
+          margin={[8, 8]}
+          containerPadding={[0, 0]}
+          isDraggable={true}
+          isResizable={true}
+          useCSSTransforms={true}
+        >
+          {/* Main Trading Chart */}
+          <div key="chart">
+            {renderPanel(
+              'chart',
+              <TradingChart 
+                symbol={selectedSymbol} 
+                timeframe={timeframe}
+              />,
+              `${selectedSymbol} Chart`
+            )}
+          </div>
+
+          {/* Real-time Prices */}
+          <div key="prices">
+            {renderPanel(
+              'prices',
+              <RealTimePrices 
+                tickers={tickers} 
+                onSymbolSelect={handleSymbolChange}
+              />,
+              'Market Prices'
+            )}
+          </div>
+
+          {/* Order Book */}
+          <div key="orderbook">
+            {renderPanel(
+              'orderbook',
+              <OrderBook symbol={selectedSymbol} />,
+              'Order Book'
+            )}
+          </div>
+
+          {/* Trading Panel */}
+          <div key="trading">
+            {renderPanel(
+              'trading',
+              <TradingPanel symbol={selectedSymbol} />,
+              'Trading Panel'
+            )}
+          </div>
+
+          {/* Positions */}
+          <div key="positions">
+            {renderPanel(
+              'positions',
+              <PositionsPanel />,
+              'Positions'
+            )}
+          </div>
+
+          {/* AMD Indicator */}
+          <div key="amd">
+            {renderPanel(
+              'amd',
+              <AMDIndicator 
+                symbol={selectedSymbol} 
+                timeframe={timeframe}
+              />,
+              'AMD Analysis'
+            )}
+          </div>
+        </ResponsiveGridLayout>
+      )}
+
+      {activeTab === 1 && (
+        /* Quantitative Analysis Panel */
+        <Box sx={{ height: 'calc(100vh - 200px)', overflow: 'auto' }}>
+          <QuantitativePanel />
+        </Box>
+      )}
+
+      {activeTab === 2 && (
+        /* Market Microstructure Analysis */
+        <Box sx={{ height: 'calc(100vh - 200px)', overflow: 'auto' }}>
+          <MarketMicrostructureChart />
+        </Box>
+      )}
+
+      {activeTab === 3 && (
+        /* Statistical Arbitrage & Pairs Trading */
+        <Box sx={{ height: 'calc(100vh - 200px)', overflow: 'auto' }}>
+          <PairsTradingPanel />
+        </Box>
+      )}
+
+      {/* Floating Action Button for Quick Access */}
+      <Fab
+        color="primary"
+        sx={{ 
+          position: 'fixed', 
+          bottom: 16, 
+          right: 16,
+          background: 'linear-gradient(45deg, #2196F3 30%, #21CBF3 90%)',
+          '&:hover': {
+            background: 'linear-gradient(45deg, #1976D2 30%, #1E88E5 90%)',
+          }
+        }}
+        onClick={() => setActiveTab((activeTab + 1) % 4)}
       >
-        {/* Main Trading Chart */}
-        <div key="chart">
-          {renderPanel(
-            'chart',
-            <TradingChart 
-              symbol={selectedSymbol} 
-              timeframe={timeframe}
-            />,
-            `${selectedSymbol} Chart`
-          )}
-        </div>
-
-        {/* Real-time Prices */}
-        <div key="prices">
-          {renderPanel(
-            'prices',
-            <RealTimePrices 
-              tickers={tickers} 
-              onSymbolSelect={handleSymbolChange}
-            />,
-            'Market Prices'
-          )}
-        </div>
-
-        {/* Order Book */}
-        <div key="orderbook">
-          {renderPanel(
-            'orderbook',
-            <OrderBook symbol={selectedSymbol} />,
-            'Order Book'
-          )}
-        </div>
-
-        {/* Trading Panel */}
-        <div key="trading">
-          {renderPanel(
-            'trading',
-            <TradingPanel symbol={selectedSymbol} />,
-            'Trading Panel'
-          )}
-        </div>
-
-        {/* Positions */}
-        <div key="positions">
-          {renderPanel(
-            'positions',
-            <PositionsPanel />,
-            'Positions'
-          )}
-        </div>
-
-        {/* AMD Indicator */}
-        <div key="amd">
-          {renderPanel(
-            'amd',
-            <AMDIndicator 
-              symbol={selectedSymbol} 
-              timeframe={timeframe}
-            />,
-            'AMD Analysis'
-          )}
-        </div>
-      </ResponsiveGridLayout>
+        <Analytics />
+      </Fab>
     </Box>
   )
 }

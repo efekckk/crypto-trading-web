@@ -13,11 +13,19 @@ from app.trading.amd_detector import AMDDetector
 from app.trading.backtest_engine import BacktestEngine, BacktestConfig
 from app.services.market_data import MarketDataService
 from app.services.exchange_manager import ExchangeManager
+from app.api.quantitative_routes import router as quant_router
+from app.api.sentiment_routes import router as sentiment_router
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
 
 router = APIRouter()
+
+# Include quantitative trading routes
+router.include_router(quant_router)
+
+# Include sentiment analysis routes
+router.include_router(sentiment_router)
 
 # Pydantic models for API requests/responses
 

@@ -64,4 +64,4 @@ TA-Lib==0.4.28
 python-socketio[asyncio_client]==5.9.0
 
 # Smart Money Concepts Detection
-smartmoneyconcepts==1.1.1
+smartmoneyconcepts==0.0.26
