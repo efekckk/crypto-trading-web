@@ -15,6 +15,7 @@ from app.services.market_data import MarketDataService
 from app.services.exchange_manager import ExchangeManager
 from app.api.quantitative_routes import router as quant_router
 from app.api.sentiment_routes import router as sentiment_router
+from app.api.strategy_routes import router as strategy_router
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -26,6 +27,9 @@ router.include_router(quant_router)
 
 # Include sentiment analysis routes
 router.include_router(sentiment_router)
+
+# Include strategy recommendation routes
+router.include_router(strategy_router)
 
 # Pydantic models for API requests/responses
 
