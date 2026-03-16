@@ -1,4 +1,4 @@
-# Professional Crypto Trading Platform
+# Crypto Trading Platform
 
 A sophisticated TradingView-like cryptocurrency trading interface featuring advanced quantitative algorithms, market microstructure analysis, and professional-grade trading tools.
 
