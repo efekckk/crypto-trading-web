@@ -5,7 +5,12 @@ Smart Money Concepts based trading algorithm
 
 import pandas as pd
 import numpy as np
-import talib
+try:
+    import talib
+    TALIB_AVAILABLE = True
+except ImportError:
+    TALIB_AVAILABLE = False
+    talib = None  # type: ignore
 from typing import Dict, List, Optional, Tuple, Any
 from datetime import datetime, timedelta
 import asyncio
@@ -13,6 +18,13 @@ from dataclasses import dataclass
 from enum import Enum
 
 from app.core.logging import get_logger
+
+# binance_ws injected at startup via set_binance_ws()
+_binance_ws = None
+
+def set_binance_ws(ws):
+    global _binance_ws
+    _binance_ws = ws
 
 logger = get_logger(__name__)
 
@@ -154,6 +166,9 @@ class AMDDetector:
                 ohlcv_data,
             )
 
+            # Build per-candle phase history for chart rendering
+            phase_history = self._build_phase_history(ohlcv_data)
+
             analysis_result = {
                 "symbol": symbol,
                 "timeframe": timeframe,
@@ -165,6 +180,7 @@ class AMDDetector:
                 "liquidity_pools": [
                     self._liquidity_pool_to_dict(lp) for lp in liquidity_pools
                 ],
+                "phase_history": phase_history,
                 "signal": self._signal_to_dict(signal) if signal else None,
                 "market_structure": self._analyze_market_structure(ohlcv_data),
                 "confidence_score": self._calculate_confidence_score(
@@ -181,88 +197,173 @@ class AMDDetector:
     async def _fetch_market_data(
         self, symbol: str, timeframe: str
     ) -> Optional[pd.DataFrame]:
-        """Fetch OHLCV data from exchange (simulated for now)"""
-        # TODO: Implement real exchange data fetching
-        # This is a simulation for development
+        """Fetch real OHLCV data from Binance via binance_ws service"""
+        global _binance_ws
+        try:
+            if _binance_ws is not None:
+                # Convert BTC/USDT -> BTCUSDT
+                binance_symbol = symbol.replace("/", "")
+                # Map timeframe
+                tf_map = {"1m":"1m","5m":"5m","15m":"15m","30m":"30m",
+                          "1h":"1h","4h":"4h","1d":"1d"}
+                interval = tf_map.get(timeframe, "1h")
+                klines = await _binance_ws.fetch_historical_klines(
+                    binance_symbol, interval, limit=300
+                )
+                if klines and len(klines) >= 20:
+                    df = pd.DataFrame(klines)
+                    df["timestamp"] = pd.to_datetime(df["timestamp"])
+                    for col in ["open", "high", "low", "close", "volume"]:
+                        df[col] = df[col].astype(float)
+                    logger.info(f"✅ Real Binance data loaded: {len(df)} candles for {symbol}")
+                    return df
+        except Exception as e:
+            logger.warning(f"⚠️ Real data fetch failed, falling back to simulation: {e}")
 
+        # Fallback: simulated data
+        logger.warning(f"⚠️ Using simulated data for {symbol}")
         dates = pd.date_range(
             start=datetime.now() - timedelta(days=self.lookback_period),
             end=datetime.now(),
             freq="H",
         )
-
-        # Generate realistic price data
-        np.random.seed(42)
-        base_price = 45000  # BTC price simulation
-        price_changes = np.random.normal(0, 0.02, len(dates))
+        np.random.seed(int(datetime.now().timestamp()) % 1000)
+        base_price = 70000
+        price_changes = np.random.normal(0, 0.015, len(dates))
         prices = [base_price]
-
         for change in price_changes[1:]:
-            new_price = prices[-1] * (1 + change)
-            prices.append(new_price)
-
+            prices.append(prices[-1] * (1 + change))
         data = []
         for i, date in enumerate(dates):
-            open_price = prices[i]
-            close_price = prices[i] * (1 + np.random.normal(0, 0.005))
-            high_price = max(open_price, close_price) * (
-                1 + abs(np.random.normal(0, 0.01))
-            )
-            low_price = min(open_price, close_price) * (
-                1 - abs(np.random.normal(0, 0.01))
-            )
-            volume = np.random.uniform(100, 1000)
-
-            data.append(
-                {
-                    "timestamp": date,
-                    "open": open_price,
-                    "high": high_price,
-                    "low": low_price,
-                    "close": close_price,
-                    "volume": volume,
-                }
-            )
-
+            o = prices[i]
+            c = o * (1 + np.random.normal(0, 0.003))
+            h = max(o, c) * (1 + abs(np.random.normal(0, 0.008)))
+            l = min(o, c) * (1 - abs(np.random.normal(0, 0.008)))
+            data.append({"timestamp": date, "open": o, "high": h, "low": l,
+                          "close": c, "volume": np.random.uniform(100, 1000)})
         return pd.DataFrame(data)
 
     def _detect_amd_phase(self, df: pd.DataFrame) -> AMDPhase:
-        """Detect current AMD phase"""
+        """
+        Detect AMD phase using dynamic, percentile-based thresholds.
+        Works correctly with real BTC/USDT data where typical 1h volatility is 0.5-3%.
+        """
         if len(df) < 20:
             return AMDPhase.NONE
 
-        recent_data = df.tail(20)
+        data = df.tail(20).copy()
+        closes = data["close"].values.astype(float)
+        highs  = data["high"].values.astype(float)
+        lows   = data["low"].values.astype(float)
+        vols   = data["volume"].values.astype(float)
 
-        # Calculate volatility
-        volatility = (
-            recent_data["high"].rolling(10).std().iloc[-1] / recent_data["close"].mean()
-        )
+        mean_price = float(np.mean(closes))
+        if mean_price == 0:
+            return AMDPhase.NONE
 
-        # Calculate volume trend
-        volume_ma_short = recent_data["volume"].rolling(5).mean().iloc[-1]
-        volume_ma_long = recent_data["volume"].rolling(15).mean().iloc[-1]
+        # ── Candle ranges (high-low / close) ──────────────────────────────────
+        candle_ranges = (highs - lows) / closes
 
-        # Price range analysis
-        price_range = (
-            recent_data["high"].max() - recent_data["low"].min()
-        ) / recent_data["close"].mean()
+        # Dynamic percentile thresholds based on this window
+        p25_range = float(np.percentile(candle_ranges, 25))
+        p75_range = float(np.percentile(candle_ranges, 75))
+        p90_range = float(np.percentile(candle_ranges, 90))
 
-        # Accumulation: Low volatility, tight range
-        if volatility < 0.02 and price_range < 0.05:
+        last_range  = float(candle_ranges[-1])
+        avg_range   = float(np.mean(candle_ranges))
+
+        # ── Volume trend ──────────────────────────────────────────────────────
+        vol_short = float(np.mean(vols[-5:]))
+        vol_long  = float(np.mean(vols[-15:]))
+        vol_ratio = vol_short / vol_long if vol_long > 0 else 1.0
+
+        # ── Price range over the window ───────────────────────────────────────
+        window_range = (float(np.max(highs)) - float(np.min(lows))) / mean_price
+
+        # ── Momentum (close change over last 5 candles) ───────────────────────
+        momentum = (closes[-1] - closes[-5]) / closes[-5] if closes[-5] > 0 else 0.0
+
+        # ── Price compression (std of closes / mean) ─────────────────────────
+        close_std = float(np.std(closes[-10:])) / mean_price
+
+        # ── ACCUMULATION ─────────────────────────────────────────────────────
+        # Tight range, low momentum, low-medium volume
+        # window_range < 2% AND close_std < 0.8% AND |momentum| < 1.5%
+        if (window_range < 0.025
+                and close_std < 0.008
+                and abs(momentum) < 0.015
+                and vol_ratio < 1.3):
             return AMDPhase.ACCUMULATION
 
-        # Manipulation: Sharp moves outside normal range
-        last_candle = recent_data.iloc[-1]
-        candle_range = (last_candle["high"] - last_candle["low"]) / last_candle["close"]
-
-        if candle_range > 0.03 and volume_ma_short > volume_ma_long * 1.5:
+        # ── MANIPULATION ─────────────────────────────────────────────────────
+        # Last candle is a large spike above p75 range AND volume surge
+        # OR sudden strong directional move after accumulation
+        if (last_range > p75_range * 1.3
+                and vol_ratio > 1.2):
             return AMDPhase.MANIPULATION
 
-        # Distribution: High volatility, increasing volume
-        if volatility > 0.03 and volume_ma_short > volume_ma_long * 1.2:
+        # ── DISTRIBUTION ─────────────────────────────────────────────────────
+        # Wide swings (volatility), volume higher than average
+        # Many candles above p50 range AND volume elevated
+        wide_candles = int(np.sum(candle_ranges > p25_range * 1.5))
+        if (wide_candles >= 6
+                and vol_ratio > 1.1
+                and window_range > 0.02):
             return AMDPhase.DISTRIBUTION
 
         return AMDPhase.NONE
+
+    def _build_phase_history(self, df: pd.DataFrame) -> List[Dict]:
+        """
+        Sliding-window AMD phase detection for every candle.
+        Returns a list of {timestamp, phase, price} events — only phase-change points.
+        """
+        if len(df) < 25:
+            return []
+
+        window = 20
+        # Step 1: collect (index, phase) for every candle
+        raw: list = []
+        for i in range(window, len(df)):
+            window_df = df.iloc[i - window: i + 1]
+            phase = self._detect_amd_phase(window_df)
+            raw.append((i, phase))
+
+        # Step 2: group consecutive same-phase runs into zones
+        zones = []
+        if not raw:
+            return zones
+
+        cur_phase = raw[0][1]
+        zone_start = raw[0][0]
+
+        def _ts(row) -> str:
+            ts = row["timestamp"]
+            return ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+
+        def _commit(start_i: int, end_i: int, phase: "AMDPhase"):
+            if phase == AMDPhase.NONE:
+                return
+            seg = df.iloc[start_i: end_i + 1]
+            zones.append({
+                "phase":      phase.value,
+                "start_time": _ts(df.iloc[start_i]),
+                "end_time":   _ts(df.iloc[end_i]),
+                "zone_high":  float(seg["high"].max()),
+                "zone_low":   float(seg["low"].min()),
+                "price":      float((seg["high"].max() + seg["low"].min()) / 2),
+            })
+
+        for idx, (i, phase) in enumerate(raw[1:], start=1):
+            if phase != cur_phase:
+                _commit(zone_start, raw[idx - 1][0], cur_phase)
+                cur_phase  = phase
+                zone_start = i
+
+        # last zone
+        _commit(zone_start, raw[-1][0], cur_phase)
+
+        return zones
 
     def _detect_trading_session(self) -> SessionType:
         """Detect current trading session based on UTC time"""

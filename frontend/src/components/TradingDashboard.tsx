@@ -36,6 +36,7 @@ import RealTimePrices from './RealTimePrices'
 import QuantitativePanel from './QuantitativePanel'
 import MarketMicrostructureChart from './MarketMicrostructureChart'
 import PairsTradingPanel from './PairsTradingPanel'
+import SignalPerformance from './SignalPerformance'
 
 import { useMarketData } from '../hooks/useMarketData'
 import { useWebSocket } from '../hooks/useWebSocket'
@@ -48,12 +49,12 @@ const ResponsiveGridLayout = WidthProvider(Responsive)
 // Grid layout configurations for different screen sizes
 const layouts = {
   lg: [
-    { i: 'chart', x: 0, y: 0, w: 8, h: 12, minW: 6, minH: 8 },
-    { i: 'prices', x: 8, y: 0, w: 4, h: 4, minW: 3, minH: 3 },
-    { i: 'orderbook', x: 8, y: 4, w: 4, h: 8, minW: 3, minH: 6 },
-    { i: 'trading', x: 0, y: 12, w: 4, h: 8, minW: 3, minH: 6 },
-    { i: 'positions', x: 4, y: 12, w: 4, h: 8, minW: 3, minH: 6 },
-    { i: 'amd', x: 8, y: 12, w: 4, h: 8, minW: 3, minH: 6 },
+    { i: 'chart',       x: 0, y: 0,  w: 8, h: 14, minW: 6, minH: 8 },
+    { i: 'prices',      x: 8, y: 0,  w: 4, h: 5,  minW: 3, minH: 3 },
+    { i: 'orderbook',   x: 8, y: 5,  w: 4, h: 9,  minW: 3, minH: 6 },
+    { i: 'performance', x: 0, y: 14, w: 8, h: 14, minW: 6, minH: 10 },
+    { i: 'trading',     x: 8, y: 14, w: 4, h: 7,  minW: 3, minH: 6 },
+    { i: 'positions',   x: 8, y: 21, w: 4, h: 7,  minW: 3, minH: 6 },
   ],
   md: [
     { i: 'chart', x: 0, y: 0, w: 6, h: 10 },
@@ -184,7 +185,7 @@ const TradingDashboard: React.FC = () => {
       </Box>
       
       {/* Panel Content */}
-      <Box sx={{ flex: 1, overflow: 'auto' }}>
+      <Box sx={{ flex: 1, overflow: 'auto', minHeight: 0 }}>
         {children}
       </Box>
     </Paper>
@@ -225,7 +226,7 @@ const TradingDashboard: React.FC = () => {
   }
 
   return (
-    <Box sx={{ height: '100%', p: 1, background: '#0d1421' }}>
+    <Box sx={{ minHeight: '100%', p: 1, background: '#0d1421' }}>
       {/* Dashboard Header */}
       <Box 
         sx={{ 
@@ -341,6 +342,7 @@ const TradingDashboard: React.FC = () => {
           isDraggable={true}
           isResizable={true}
           useCSSTransforms={true}
+          draggableHandle=".grid-item-header"
         >
           {/* Main Trading Chart */}
           <div key="chart">
@@ -375,6 +377,18 @@ const TradingDashboard: React.FC = () => {
             )}
           </div>
 
+          {/* Signal Performance */}
+          <div key="performance">
+            {renderPanel(
+              'performance',
+              <SignalPerformance
+                symbol={selectedSymbol}
+                timeframe={timeframe}
+              />,
+              '📈 Sinyal Performansı & Geçmiş'
+            )}
+          </div>
+
           {/* Trading Panel */}
           <div key="trading">
             {renderPanel(
@@ -390,18 +404,6 @@ const TradingDashboard: React.FC = () => {
               'positions',
               <PositionsPanel />,
               'Positions'
-            )}
-          </div>
-
-          {/* AMD Indicator */}
-          <div key="amd">
-            {renderPanel(
-              'amd',
-              <AMDIndicator 
-                symbol={selectedSymbol} 
-                timeframe={timeframe}
-              />,
-              'AMD Analysis'
             )}
           </div>
         </ResponsiveGridLayout>

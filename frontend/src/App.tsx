@@ -23,7 +23,7 @@ function App() {
       <Navbar />
       
       {/* Main Content */}
-      <Box sx={{ flex: 1, overflow: 'hidden' }}>
+      <Box sx={{ flex: 1, overflow: 'auto' }}>
         <Routes>
           <Route 
             path="/" 

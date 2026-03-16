@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     PROMETHEUS_PORT: int = 8000
     HEALTH_CHECK_PORT: int = 8080
 
+    # API Key Auth (mobile app + external access)
+    APP_API_KEY: Optional[str] = None
+
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def assemble_cors_origins(cls, v):

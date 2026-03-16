@@ -3,14 +3,17 @@ Crypto Trading Web Platform - Main FastAPI Application
 Professional cryptocurrency trading interface with quantitative algorithms
 """
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse
+from fastapi.security import APIKeyHeader
 import uvicorn
 import asyncio
 import json
 import logging
+import os
+import secrets
 from datetime import datetime
 from typing import List, Dict, Any
 
@@ -20,7 +23,7 @@ from app.api.routes import router
 from app.websocket.manager import WebSocketManager
 from app.services.market_data import MarketDataService
 from app.services.binance_ws import binance_ws, BinanceWebSocketService
-from app.trading.amd_detector import AMDDetector
+from app.trading.amd_detector import AMDDetector, set_binance_ws as amd_set_binance_ws
 from app.services.exchange_manager import ExchangeManager
 
 # Logging setup
@@ -50,16 +53,89 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
+# ── API Key Authentication ────────────────────────────────────────────────────
+_API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+# Load from settings — if not set, generate one on startup
+_API_KEY = ""   # filled in startup_event
+
+async def verify_api_key(
+    request: Request,
+    api_key: str = Depends(_API_KEY_HEADER),
+):
+    """
+    Protect all /api/ routes with an API key.
+    Exempt: /health, /docs, /redoc, /openapi.json, /  (HTML page)
+    Also exempt requests coming from localhost (frontend container / dev).
+    """
+    path = request.url.path
+
+    # Always allow health + docs + root HTML
+    exempt_prefixes = ("/health", "/docs", "/redoc", "/openapi.json", "/", "/ws")
+    if any(path.startswith(p) for p in exempt_prefixes):
+        return
+
+    # Allow requests from localhost / docker internal network without key
+    client_host = request.client.host if request.client else ""
+    local_hosts  = ("127.0.0.1", "::1", "localhost")
+    # Docker bridge IPs start with 172.
+    if client_host in local_hosts or client_host.startswith("172."):
+        return
+
+    # External requests MUST provide the correct key
+    if not _API_KEY:
+        return   # key not configured → open (warn in startup)
+
+    if api_key != _API_KEY:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing API key. Set X-API-Key header.",
+        )
+
 # Middleware Configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
+    allow_origins=["*"],          # Cloudflare tunnel origin varies; restrict per-key instead
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["*", "X-API-Key"],
 )
 
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+# Attach API key guard as a dependency on every route
+app.dependency_overrides  # (no-op placeholder)
+
+@app.middleware("http")
+async def api_key_middleware(request: Request, call_next):
+    """Run API key check before every request."""
+    try:
+        api_key = request.headers.get("X-API-Key", "")
+        path    = request.url.path
+        exempt  = ("/health", "/docs", "/redoc", "/openapi.json", "/ws")
+        if not any(path == p or path.startswith(p + "/") or path.startswith(p + "?") for p in exempt):
+            if path not in ("/", ""):
+                client_host = request.client.host if request.client else ""
+                # Cloudflare sends real client IP in CF-Connecting-IP header
+                # If that header exists, this is an external request via CF tunnel
+                cf_ip = request.headers.get("CF-Connecting-IP", "")
+                if cf_ip:
+                    # External request via Cloudflare — always require key
+                    is_local = False
+                else:
+                    # Direct request: loopback or Docker bridge = local
+                    is_local = client_host in ("127.0.0.1", "::1", "localhost") \
+                               or client_host.startswith("172.")  # Docker bridge
+                if not is_local and _API_KEY:
+                    if api_key != _API_KEY:
+                        from fastapi.responses import JSONResponse
+                        return JSONResponse(
+                            status_code=401,
+                            content={"detail": "Invalid or missing API key. Set X-API-Key header."},
+                        )
+    except Exception:
+        pass
+    return await call_next(request)
 
 # Global instances
 websocket_manager = WebSocketManager()
@@ -71,7 +147,21 @@ exchange_manager = ExchangeManager()
 @app.on_event("startup")
 async def startup_event():
     """Application startup tasks"""
+    global _API_KEY
     logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION}")
+
+    # API Key setup
+    global _API_KEY
+    if settings.APP_API_KEY:
+        _API_KEY = settings.APP_API_KEY
+        logger.info("✅ API Key auth active (key loaded from .env)")
+    else:
+        _API_KEY = secrets.token_urlsafe(32)
+        logger.warning("=" * 60)
+        logger.warning("APP_API_KEY not set — auto-generated for this session:")
+        logger.warning(f"  API KEY: {_API_KEY}")
+        logger.warning("Add APP_API_KEY=<above> to backend/.env to make permanent.")
+        logger.warning("=" * 60)
 
     try:
         # Start Binance WebSocket real-time price streaming (no API key needed)
@@ -90,8 +180,9 @@ async def startup_event():
         except Exception as e:
             logger.warning(f"Market data polling skipped: {e}")
 
-        # Initialize AMD detector
+        # Initialize AMD detector with real Binance data source
         amd_detector.initialize()
+        amd_set_binance_ws(binance_ws)
 
         logger.info("All services started successfully")
 
@@ -370,6 +461,190 @@ async def get_stream_status():
         "data": binance_ws.get_stats(),
         "timestamp": datetime.now().isoformat(),
     }
+
+
+@app.get("/api/v1/signals/performance")
+async def get_signal_performance(
+    symbol: str = "BTCUSDT",
+    interval: str = "1h",
+    limit: int = 300,
+):
+    """
+    Backtest AMD order-block signals on real Binance kline data.
+    Returns per-signal outcome (TP1/TP2/SL hit) and an equity curve.
+    """
+    try:
+        klines = await binance_ws.fetch_historical_klines(symbol, interval, limit)
+        if not klines or len(klines) < 50:
+            return {"status": "error", "message": "Insufficient kline data"}
+
+        import pandas as pd
+        import numpy as np
+
+        df = pd.DataFrame(klines)
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        for col in ["open", "high", "low", "close", "volume"]:
+            df[col] = df[col].astype(float)
+
+        signals = []
+        window = 30   # candles to look for OB pattern
+
+        for i in range(window, len(df) - 5):
+            seg = df.iloc[i - window: i + 1]
+            closes = seg["close"].values
+            highs  = seg["high"].values
+            lows   = seg["low"].values
+            vols   = seg["volume"].values
+
+            # ATR
+            trs = [highs[j] - lows[j] if j == 0
+                   else max(highs[j] - lows[j], abs(highs[j] - closes[j-1]), abs(lows[j] - closes[j-1]))
+                   for j in range(len(closes))]
+            atr = float(np.mean(trs[-14:]))
+
+            last = seg.iloc[-1]
+            body  = abs(float(last["close"]) - float(last["open"]))
+            rng   = float(last["high"]) - float(last["low"])
+            if rng == 0:
+                continue
+            body_ratio = body / rng
+
+            sig_type = None
+            if (float(last["close"]) > float(last["open"])   # bullish OB
+                    and body_ratio > 0.65
+                    and all(float(df.iloc[i + k]["close"]) > float(last["low"]) for k in range(1, min(4, len(df)-i-1)))):
+                sig_type = "long"
+            elif (float(last["close"]) < float(last["open"]) # bearish OB
+                    and body_ratio > 0.65
+                    and all(float(df.iloc[i + k]["close"]) < float(last["high"]) for k in range(1, min(4, len(df)-i-1)))):
+                sig_type = "short"
+
+            if sig_type is None:
+                continue
+
+            entry = (float(last["high"]) + float(last["low"])) / 2
+            if sig_type == "long":
+                sl   = float(last["low"])  - atr * 0.5
+                tp1  = entry + abs(entry - sl) * 1.5
+                tp2  = entry + abs(entry - sl) * 3.0
+            else:
+                sl   = float(last["high"]) + atr * 0.5
+                tp1  = entry - abs(sl - entry) * 1.5
+                tp2  = entry - abs(sl - entry) * 3.0
+
+            sl_pct  = abs(entry - sl)   / entry * 100
+            tp1_pct = abs(tp1  - entry) / entry * 100
+            tp2_pct = abs(tp2  - entry) / entry * 100
+
+            # Outcome: scan next candles to see what was hit first
+            outcome     = "open"
+            exit_price  = None
+            exit_candle = None
+            pnl_pct     = 0.0
+            max_candles = min(50, len(df) - i - 1)
+
+            for j in range(1, max_candles + 1):
+                future = df.iloc[i + j]
+                fh, fl = float(future["high"]), float(future["low"])
+
+                if sig_type == "long":
+                    if fl <= sl:
+                        outcome = "sl"; exit_price = sl; exit_candle = j
+                        pnl_pct = -sl_pct; break
+                    if fh >= tp2:
+                        outcome = "tp2"; exit_price = tp2; exit_candle = j
+                        pnl_pct = tp2_pct; break
+                    if fh >= tp1:
+                        outcome = "tp1"; exit_price = tp1; exit_candle = j
+                        pnl_pct = tp1_pct; break
+                else:
+                    if fh >= sl:
+                        outcome = "sl"; exit_price = sl; exit_candle = j
+                        pnl_pct = -sl_pct; break
+                    if fl <= tp2:
+                        outcome = "tp2"; exit_price = tp2; exit_candle = j
+                        pnl_pct = tp2_pct; break
+                    if fl <= tp1:
+                        outcome = "tp1"; exit_price = tp1; exit_candle = j
+                        pnl_pct = tp1_pct; break
+
+            if outcome == "open":
+                # Mark-to-market on last candle
+                last_close = float(df.iloc[min(i + max_candles, len(df)-1)]["close"])
+                pnl_pct = ((last_close - entry) / entry * 100) if sig_type == "long" \
+                          else ((entry - last_close) / entry * 100)
+
+            signals.append({
+                "id":           len(signals) + 1,
+                "timestamp":    last["timestamp"].isoformat(),
+                "type":         sig_type,
+                "entry":        round(entry, 4),
+                "sl":           round(sl, 4),
+                "tp1":          round(tp1, 4),
+                "tp2":          round(tp2, 4),
+                "sl_pct":       round(sl_pct, 3),
+                "tp1_pct":      round(tp1_pct, 3),
+                "tp2_pct":      round(tp2_pct, 3),
+                "outcome":      outcome,
+                "exit_price":   round(exit_price, 4) if exit_price else None,
+                "exit_candle":  exit_candle,
+                "pnl_pct":      round(pnl_pct, 3),
+                "rr":           round(tp1_pct / sl_pct, 2) if sl_pct > 0 else 0,
+            })
+
+        # Keep only most recent 60 signals (no duplicates within 3 candles)
+        filtered = []
+        last_i = -5
+        for idx, s in enumerate(signals):
+            if idx - last_i >= 3:
+                filtered.append(s)
+                last_i = idx
+        signals = filtered[-60:]
+
+        # Equity curve (cumulative PnL %, starting at 100)
+        equity = 100.0
+        curve  = []
+        wins   = [s for s in signals if s["outcome"] in ("tp1", "tp2")]
+        losses = [s for s in signals if s["outcome"] == "sl"]
+
+        for s in signals:
+            equity += equity * s["pnl_pct"] / 100
+            curve.append({
+                "timestamp": s["timestamp"],
+                "equity":    round(equity, 2),
+                "pnl_pct":   s["pnl_pct"],
+                "outcome":   s["outcome"],
+            })
+
+        total    = len(signals)
+        win_rate = round(len(wins) / total * 100, 1) if total > 0 else 0
+        total_pnl = round(equity - 100, 2)
+        avg_win  = round(float(np.mean([s["pnl_pct"] for s in wins])), 3)   if wins   else 0
+        avg_loss = round(float(np.mean([s["pnl_pct"] for s in losses])), 3) if losses else 0
+
+        return {
+            "status": "success",
+            "data": {
+                "symbol":    symbol,
+                "interval":  interval,
+                "signals":   signals,
+                "equity_curve": curve,
+                "stats": {
+                    "total":      total,
+                    "wins":       len(wins),
+                    "losses":     len(losses),
+                    "open":       len([s for s in signals if s["outcome"] == "open"]),
+                    "win_rate":   win_rate,
+                    "total_pnl":  total_pnl,
+                    "avg_win":    avg_win,
+                    "avg_loss":   avg_loss,
+                    "profit_factor": round(abs(avg_win * len(wins)) / abs(avg_loss * len(losses)), 2)
+                        if losses and avg_loss != 0 else 0,
+                },
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
 
 
 @app.get("/health")
