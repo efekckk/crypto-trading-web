@@ -6,11 +6,11 @@ Smart Money Concepts based trading algorithm
 import pandas as pd
 import numpy as np
 try:
-    import talib
+    import talib  # type: ignore[import-untyped]
     TALIB_AVAILABLE = True
 except ImportError:
     TALIB_AVAILABLE = False
-    talib = None  # type: ignore
+    talib = None  # type: ignore[assignment]
 from typing import Dict, List, Optional, Tuple, Any
 from datetime import datetime, timedelta
 import asyncio
@@ -520,6 +520,151 @@ class AMDDetector:
         pools.sort(key=lambda x: x.timestamp, reverse=True)
         return pools[:10]
 
+    def _detect_accumulation_range(self, df: pd.DataFrame) -> Optional[Dict]:
+        """
+        PDF Rule: Accumulation = price ranging between two points, collecting
+        orders on both sides. At least 8 candles in a tight range.
+        Returns: { high, low, start_idx, candle_count } or None
+        """
+        if len(df) < 8:
+            return None
+
+        atr = self._calculate_atr(df)
+        if atr == 0:
+            return None
+
+        # Scan last 60 candles for the longest tight range
+        best = None
+        for start in range(max(0, len(df) - 60), len(df) - 8):
+            seg = df.iloc[start:]
+            rng_high = float(seg["high"].max())
+            rng_low  = float(seg["low"].min())
+            rng_size = rng_high - rng_low
+
+            # Accumulation range must be < 3x ATR (tight)
+            if rng_size > atr * 3:
+                continue
+
+            # Must have at least 8 candles
+            if len(seg) < 8:
+                continue
+
+            # Check price stayed within range (no breakout > 0.5 ATR outside)
+            violations = sum(
+                1 for i in range(len(seg))
+                if float(seg.iloc[i]["high"]) > rng_high + atr * 0.5
+                or float(seg.iloc[i]["low"])  < rng_low  - atr * 0.5
+            )
+            if violations > len(seg) * 0.15:  # max 15% violations
+                continue
+
+            if best is None or len(seg) > best["candle_count"]:
+                best = {
+                    "high":         rng_high,
+                    "low":          rng_low,
+                    "mid":          (rng_high + rng_low) / 2,
+                    "start_idx":    start,
+                    "candle_count": len(seg),
+                    "atr_ratio":    rng_size / atr,
+                }
+
+        return best
+
+    def _detect_manipulation_sweep(
+        self, df: pd.DataFrame, accum: Dict
+    ) -> Optional[Dict]:
+        """
+        PDF Rule: Manipulation = price breaks OUTSIDE the accumulation range
+        sweeping retail stop losses, then RETURNS inside.
+        This is the entry trigger.
+        Returns: { direction, sweep_low/high, sweep_candle_idx, poi_touched }
+        """
+        if not accum or len(df) < 3:
+            return None
+
+        last   = df.iloc[-1]
+        prev   = df.iloc[-2]
+        atr    = self._calculate_atr(df)
+        a_high = accum["high"]
+        a_low  = accum["low"]
+
+        # Bearish manipulation: price swept BELOW accumulation low
+        # then closed back above (bull trap → LONG setup)
+        if (float(prev["low"]) < a_low - atr * 0.1        # swept below
+                and float(last["close"]) > a_low):         # closed back inside
+            return {
+                "direction":        "long",
+                "sweep_level":      float(prev["low"]),
+                "sweep_candle_idx": len(df) - 2,
+                "accum_high":       a_high,
+                "accum_low":        a_low,
+            }
+
+        # Bullish manipulation: price swept ABOVE accumulation high
+        # then closed back below (bear trap → SHORT setup)
+        if (float(prev["high"]) > a_high + atr * 0.1      # swept above
+                and float(last["close"]) < a_high):        # closed back inside
+            return {
+                "direction":        "short",
+                "sweep_level":      float(prev["high"]),
+                "sweep_candle_idx": len(df) - 2,
+                "accum_high":       a_high,
+                "accum_low":        a_low,
+            }
+
+        return None
+
+    def _find_poi_hit(
+        self,
+        df: pd.DataFrame,
+        direction: str,
+        order_blocks: List[OrderBlock],
+        fvgs: List[FairValueGap],
+    ) -> Optional[Dict]:
+        """
+        PDF Rule: Manipulation MUST sweep into a POI (Order Block / FVG / Demand Zone).
+        If price touched a POI during the manipulation sweep → high confidence signal.
+        """
+        if len(df) == 0:
+            return None
+
+        last  = df.iloc[-1]
+        prev  = df.iloc[-2] if len(df) > 1 else last
+        cp    = float(last["close"])
+        sweep_low  = min(float(prev["low"]),  float(last["low"]))
+        sweep_high = max(float(prev["high"]), float(last["high"]))
+
+        if direction == "long":
+            # Look for bullish OB or upward FVG below current price
+            for ob in order_blocks:
+                if ob.type == "bullish" and not ob.tested:
+                    if sweep_low <= ob.high and sweep_low >= ob.low * 0.98:
+                        return {"poi_type": "OB_bullish", "poi_high": ob.high, "poi_low": ob.low, "entry": ob.high}
+            for fvg in fvgs:
+                if fvg.direction == "up" and not fvg.filled:
+                    if sweep_low <= fvg.gap_high and sweep_low >= fvg.gap_low * 0.98:
+                        return {"poi_type": "FVG_bullish", "poi_high": fvg.gap_high, "poi_low": fvg.gap_low, "entry": fvg.gap_high}
+            # No POI found but sweep valid — use nearest OB
+            bull_obs = sorted([ob for ob in order_blocks if ob.type == "bullish"], key=lambda o: abs((o.high+o.low)/2 - cp))
+            if bull_obs:
+                ob = bull_obs[0]
+                return {"poi_type": "OB_bullish_nearest", "poi_high": ob.high, "poi_low": ob.low, "entry": ob.high}
+        else:
+            for ob in order_blocks:
+                if ob.type == "bearish" and not ob.tested:
+                    if sweep_high >= ob.low and sweep_high <= ob.high * 1.02:
+                        return {"poi_type": "OB_bearish", "poi_high": ob.high, "poi_low": ob.low, "entry": ob.low}
+            for fvg in fvgs:
+                if fvg.direction == "down" and not fvg.filled:
+                    if sweep_high >= fvg.gap_low and sweep_high <= fvg.gap_high * 1.02:
+                        return {"poi_type": "FVG_bearish", "poi_high": fvg.gap_high, "poi_low": fvg.gap_low, "entry": fvg.gap_low}
+            bear_obs = sorted([ob for ob in order_blocks if ob.type == "bearish"], key=lambda o: abs((o.high+o.low)/2 - cp))
+            if bear_obs:
+                ob = bear_obs[0]
+                return {"poi_type": "OB_bearish_nearest", "poi_high": ob.high, "poi_low": ob.low, "entry": ob.low}
+
+        return None
+
     def _generate_signal(
         self,
         symbol: str,
@@ -531,76 +676,148 @@ class AMDDetector:
         liquidity_pools: List[LiquidityPool],
         df: pd.DataFrame,
     ) -> Optional[AMDSignal]:
-        """Generate trading signal based on AMD analysis"""
-
-        if phase == AMDPhase.NONE or len(df) == 0:
+        """
+        PDF-accurate AMD signal generation:
+        Accumulation (range) → Manipulation (sweep of stops into POI) → Entry Signal
+        Distribution = profit target zone
+        """
+        if len(df) < 20:
             return None
 
-        current_price = df.iloc[-1]["close"]
-
-        # Look for high-probability setups
-        confidence = 0.0
-        entry_price = current_price
-        direction = "none"
-
-        # Bullish setup: Manipulation phase + bullish order block + unfilled FVG
-        bullish_ob = [
-            ob for ob in order_blocks if ob.type == "bullish" and not ob.tested
-        ]
-        unfilled_up_fvg = [
-            fvg for fvg in fvgs if fvg.direction == "up" and not fvg.filled
-        ]
-
-        if (
-            phase == AMDPhase.MANIPULATION
-            and len(bullish_ob) > 0
-            and len(unfilled_up_fvg) > 0
-        ):
-            confidence = 0.7
-            direction = "long"
-            entry_price = bullish_ob[0].low
-
-        # Bearish setup: Manipulation phase + bearish order block + unfilled FVG
-        bearish_ob = [
-            ob for ob in order_blocks if ob.type == "bearish" and not ob.tested
-        ]
-        unfilled_down_fvg = [
-            fvg for fvg in fvgs if fvg.direction == "down" and not fvg.filled
-        ]
-
-        if (
-            phase == AMDPhase.MANIPULATION
-            and len(bearish_ob) > 0
-            and len(unfilled_down_fvg) > 0
-        ):
-            confidence = 0.7
-            direction = "short"
-            entry_price = bearish_ob[0].high
-
-        # Increase confidence during optimal sessions
-        if session in [SessionType.LONDON, SessionType.NEW_YORK]:
-            confidence += 0.1
-
-        if confidence < 0.5 or direction == "none":
-            return None
-
-        # Calculate stop loss and take profit
         atr = self._calculate_atr(df)
+        if atr == 0:
+            return None
 
-        if direction == "long":
-            stop_loss = entry_price - (2 * atr)
-            take_profit = [
-                entry_price + (1.5 * atr),  # TP1
-                entry_price + (3 * atr),  # TP2
-                entry_price + (5 * atr),  # TP3
-            ]
+        cp = float(df.iloc[-1]["close"])
+
+        # ── Step 1: Detect Accumulation range ────────────────────────────────
+        accum = self._detect_accumulation_range(df)
+
+        # ── Step 2: Detect Manipulation sweep ────────────────────────────────
+        sweep = self._detect_manipulation_sweep(df, accum) if accum else None
+
+        # ── Step 3: Find POI that was touched ────────────────────────────────
+        poi = self._find_poi_hit(df, sweep["direction"], order_blocks, fvgs) if sweep else None
+
+        # If full AMD pattern found → highest confidence
+        if accum and sweep and poi:
+            direction  = sweep["direction"]
+            entry      = poi["entry"]
+            confidence = 0.85
+
+            if session in [SessionType.LONDON, SessionType.NEW_YORK]:
+                confidence += 0.1
+
+            # TP target: opposite side of accumulation range for TP1
+            # PDF: distribute into opposite POI / HTF liquidity
+            if direction == "long":
+                sl      = poi["poi_low"] - atr * 0.5
+                sl_dist = entry - sl
+                tp1     = accum["high"] + sl_dist * 0.5   # above accum high
+                tp2     = accum["high"] + sl_dist * 1.5
+                tp3     = accum["high"] + sl_dist * 3.0
+            else:
+                sl      = poi["poi_high"] + atr * 0.5
+                sl_dist = sl - entry
+                tp1     = accum["low"]  - sl_dist * 0.5
+                tp2     = accum["low"]  - sl_dist * 1.5
+                tp3     = accum["low"]  - sl_dist * 3.0
+
+        # ── Fallback: partial pattern (sweep detected, no confirmed POI) ─────
+        elif sweep:
+            direction  = sweep["direction"]
+            confidence = 0.60
+            if session in [SessionType.LONDON, SessionType.NEW_YORK]:
+                confidence += 0.1
+
+            if direction == "long":
+                obs_bull = [o for o in order_blocks if o.type == "bullish"]
+                entry    = float(obs_bull[0].high) if obs_bull else cp
+                sl       = entry - atr * 1.5
+                sl_dist  = entry - sl
+                tp1      = entry + sl_dist * 1.5
+                tp2      = entry + sl_dist * 3.0
+                tp3      = entry + sl_dist * 5.0
+            else:
+                obs_bear = [o for o in order_blocks if o.type == "bearish"]
+                entry    = float(obs_bear[0].low) if obs_bear else cp
+                sl       = entry + atr * 1.5
+                sl_dist  = sl - entry
+                tp1      = entry - sl_dist * 1.5
+                tp2      = entry - sl_dist * 3.0
+                tp3      = entry - sl_dist * 5.0
+
+        # ── Fallback 2: Accumulation range + nearest OB ──────────────────────
+        # Picks the single closest OB (bull or bear) within 2×ATR
+        elif accum:
+            # All untested OBs sorted by distance to current price
+            all_obs = sorted(
+                [o for o in order_blocks if not o.tested],
+                key=lambda o: abs((o.high + o.low) / 2 - cp)
+            )
+            nearest = next(
+                (o for o in all_obs if abs((o.high + o.low) / 2 - cp) <= atr * 2),
+                None
+            )
+            if nearest is None:
+                return None
+
+            ob_mid = (nearest.high + nearest.low) / 2
+            if nearest.type == "bullish":
+                direction  = "long"
+                entry      = float(nearest.high)
+                sl         = float(nearest.low) - atr * 0.5
+                sl_dist    = entry - sl
+                tp1        = entry + sl_dist * 1.5
+                tp2        = entry + sl_dist * 3.0
+                tp3        = entry + sl_dist * 5.0
+                confidence = 0.52
+            else:  # bearish
+                direction  = "short"
+                entry      = float(nearest.low)
+                sl         = float(nearest.high) + atr * 0.5
+                sl_dist    = sl - entry
+                tp1        = entry - sl_dist * 1.5
+                tp2        = entry - sl_dist * 3.0
+                tp3        = entry - sl_dist * 5.0
+                confidence = 0.52
+
+        # ── Fallback 3: Phase-based (legacy) ─────────────────────────────────
+        elif phase in [AMDPhase.ACCUMULATION, AMDPhase.MANIPULATION]:
+            bull_obs = [o for o in order_blocks if o.type == "bullish" and not o.tested]
+            bear_obs = [o for o in order_blocks if o.type == "bearish" and not o.tested]
+
+            if bull_obs and cp <= float(bull_obs[0].high) * 1.02:
+                direction  = "long"
+                entry      = float(bull_obs[0].high)
+                sl         = float(bull_obs[0].low) - atr * 0.5
+                sl_dist    = entry - sl
+                tp1, tp2, tp3 = entry+sl_dist*1.5, entry+sl_dist*3, entry+sl_dist*5
+                confidence = 0.55
+            elif bear_obs and cp >= float(bear_obs[0].low) * 0.98:
+                direction  = "short"
+                entry      = float(bear_obs[0].low)
+                sl         = float(bear_obs[0].high) + atr * 0.5
+                sl_dist    = sl - entry
+                tp1, tp2, tp3 = entry-sl_dist*1.5, entry-sl_dist*3, entry-sl_dist*5
+                confidence = 0.55
+            else:
+                return None
         else:
-            stop_loss = entry_price + (2 * atr)
-            take_profit = [
-                entry_price - (1.5 * atr),  # TP1
-                entry_price - (3 * atr),  # TP2
-                entry_price - (5 * atr),  # TP3
-            ]
+            return None
+
+        if confidence < 0.5:
+            return None
+
+        # Build signal metadata
+        sources = []
+        if accum:  sources.append(f"Accumulation range ({accum['candle_count']}c, ATR ratio {accum['atr_ratio']:.2f}x)")
+        if sweep:  sources.append(f"Manipulation sweep @ {sweep['sweep_level']:.2f}")
+        if poi:    sources.append(f"POI touched: {poi['poi_type']}")
+        if not sweep and not poi:
+            sources.append(f"OB proximity signal (conf {confidence:.2f})")
+        if session in [SessionType.LONDON, SessionType.NEW_YORK]:
+            sources.append(f"Session boost: {session.value}")
 
         return AMDSignal(
             symbol=symbol,
@@ -608,9 +825,9 @@ class AMDDetector:
             phase=phase,
             session=session,
             confidence=min(confidence, 1.0),
-            entry_price=entry_price,
-            stop_loss=stop_loss,
-            take_profit=take_profit,
+            entry_price=entry,
+            stop_loss=sl,
+            take_profit=[tp1, tp2, tp3],
             direction=direction,
             timestamp=datetime.now(),
             order_blocks=order_blocks,
@@ -631,9 +848,11 @@ class AMDDetector:
 
         trend = "sideways"
         if len(ma_20) > 0 and len(ma_50) > 0:
-            if ma_20.iloc[-1] > ma_50.iloc[-1] and current_price > ma_20.iloc[-1]:
+            ma20_last = float(ma_20.iloc[-1])  # type: ignore[arg-type]
+            ma50_last = float(ma_50.iloc[-1])  # type: ignore[arg-type]
+            if ma20_last > ma50_last and float(current_price) > ma20_last:
                 trend = "bullish"
-            elif ma_20.iloc[-1] < ma_50.iloc[-1] and current_price < ma_20.iloc[-1]:
+            elif ma20_last < ma50_last and float(current_price) < ma20_last:
                 trend = "bearish"
 
         # Calculate structure breaks
@@ -645,13 +864,13 @@ class AMDDetector:
             if df.iloc[i]["high"] == highs.iloc[i] or df.iloc[i]["low"] == lows.iloc[i]:
                 structure_breaks += 1
 
+        volatility = float(df["close"].rolling(20).std().iloc[-1]) / float(current_price)  # type: ignore[arg-type]
+        momentum   = float((float(current_price) - float(ma_20.iloc[-1])) / float(ma_20.iloc[-1])) if len(ma_20) > 0 else 0.0  # type: ignore[arg-type]
         return {
-            "trend": trend,
+            "trend":     trend,
             "structure": "strong" if structure_breaks > 5 else "weak",
-            "volatility": df["close"].rolling(20).std().iloc[-1] / current_price,
-            "momentum": (current_price - ma_20.iloc[-1]) / ma_20.iloc[-1]
-            if len(ma_20) > 0
-            else 0,
+            "volatility": volatility,
+            "momentum":   momentum,
         }
 
     def _calculate_confidence_score(
@@ -705,7 +924,7 @@ class AMDDetector:
             )
             tr_list.append(tr)
 
-        return np.mean(tr_list[-period:])
+        return float(np.mean(tr_list[-period:]))
 
     def _order_block_to_dict(self, ob: OrderBlock) -> Dict[str, Any]:
         """Convert OrderBlock to dictionary"""

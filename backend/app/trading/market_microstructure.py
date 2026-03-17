@@ -1,508 +1,490 @@
 """
-Market Microstructure Analysis Module
-Advanced order flow imbalance, micro-price calculation and market making algorithms
+Market Microstructure Analysis — Cont, Cucuringu & Zhang (2021)
+"Price Impact of Order Flow Imbalance: Multi-level, Cross-sectional and Forecasting"
+
+Implements:
+  - Multi-level OFI  (Eq. 2 in paper)
+  - Integrated OFI via PCA  (Eq. 10 — first principal component)
+  - Normalized OFI  (Eq. 3)
+  - VAMP  (volume-adjusted mid price, multi-level weighted)
+  - Micro-price  (best-level volume-weighted mid)
+  - Static OBI  (static order book imbalance)
+  - Price-impact signal  (PI[1] model: r ~ β × ofi¹)
+  - Avellaneda-Stoikov reservation price & optimal spread
 """
 
-import pandas as pd
-import numpy as np
-from typing import Dict, List, Optional, Tuple, Any
-from datetime import datetime, timedelta
-from dataclasses import dataclass
-from collections import deque
+from __future__ import annotations
+
 import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+from sklearn.decomposition import PCA
 
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
 
+# ─── Constants ────────────────────────────────────────────────────────────────
+MAX_LEVELS     = 10          # Number of LOB levels used (paper uses M=10)
+PCA_WINDOW     = 180         # 30 min × 6 buckets / min  (paper: 30-min window, 10s buckets)
+OFI_HISTORY    = 500         # Rolling window for OFI series
+BETA_WINDOW    = 30          # Buckets for rolling PI[1] regression
+
+
+# ─── Data-classes ─────────────────────────────────────────────────────────────
 
 @dataclass
-class OrderBookSnapshot:
-    """Order book snapshot with timestamp"""
-
-    timestamp: datetime
-    symbol: str
-    bids: List[Tuple[float, float]]  # [(price, size), ...]
-    asks: List[Tuple[float, float]]  # [(price, size), ...]
-    mid_price: float
-    spread: float
+class LOBSnapshot:
+    """Single limit-order-book snapshot."""
+    timestamp:        datetime
+    symbol:           str
+    bids:             List[Tuple[float, float]]   # [(price, qty), …] best-first
+    asks:             List[Tuple[float, float]]   # [(price, qty), …] best-first
+    mid_price:        float
+    spread:           float
     total_bid_volume: float
     total_ask_volume: float
 
 
 @dataclass
-class OrderFlowMetrics:
-    """Order flow imbalance and related metrics"""
+class MultiLevelOFI:
+    """Per-level OFI values and derived integrated OFI."""
+    levels:       List[float]          # ofi¹ … ofi^M (raw, un-normalized)
+    normalized:   List[float]          # ofi^m / Q_M  (Eq. 3)
+    integrated:   float                # ofi^I = w₁ᵀ × [ofi¹…ofi^M] / ‖w₁‖₁  (Eq. 10)
+    best_level:   float                # ofi¹  (convenience)
+    timestamp:    datetime             = field(default_factory=datetime.now)
 
-    ofi: float  # Order Flow Imbalance
-    static_obi: float  # Static Order Book Imbalance
-    micro_price: float  # Volume-weighted mid price
-    vamp: float  # Volume Adjusted Mid Price
-    liquidity_ratio: float
-    price_impact: float
+
+@dataclass
+class MicrostructureMetrics:
+    """All microstructure metrics for one snapshot."""
+    ofi:              MultiLevelOFI
+    static_obi:       float            # (bid_vol − ask_vol) / (bid_vol + ask_vol)
+    micro_price:      float            # volume-weighted mid (best level)
+    vamp:             float            # multi-level volume-adjusted mid price
+    liquidity_ratio:  float            # spread / mid
+    price_impact_est: float            # β̂ × ofi^I  (forward return estimate)
     effective_spread: float
+    pressure:         str              # 'buy' | 'sell' | 'neutral'
+    pressure_score:   float            # −1 … +1
 
 
 @dataclass
 class InventoryState:
-    """Market maker inventory state"""
-
-    position: float
-    cash: float
+    position:          float
+    cash:              float
     reservation_price: float
-    optimal_bid: float
-    optimal_ask: float
-    inventory_risk: float
+    optimal_bid:       float
+    optimal_ask:       float
+    inventory_risk:    float
 
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+def _build_snapshot(raw: Dict[str, Any]) -> LOBSnapshot:
+    """Convert raw exchange order-book dict → LOBSnapshot."""
+    bids = [(float(p), float(q)) for p, q in (raw.get("bids") or [])[:MAX_LEVELS]]
+    asks = [(float(p), float(q)) for p, q in (raw.get("asks") or [])[:MAX_LEVELS]]
+    if not bids or not asks:
+        raise ValueError("Empty order book")
+    mid   = (bids[0][0] + asks[0][0]) / 2
+    sprd  = asks[0][0] - bids[0][0]
+    return LOBSnapshot(
+        timestamp        = datetime.now(),
+        symbol           = raw.get("symbol", ""),
+        bids             = bids,
+        asks             = asks,
+        mid_price        = mid,
+        spread           = sprd,
+        total_bid_volume = sum(q for _, q in bids),
+        total_ask_volume = sum(q for _, q in asks),
+    )
+
+# keep old name for backward compat
+create_orderbook_snapshot = _build_snapshot
+
+
+# ─── Core OFI calculator ──────────────────────────────────────────────────────
+
+def _level_ofi(prev: LOBSnapshot, curr: LOBSnapshot, level: int) -> float:
+    """
+    OFI^m  (Eq. 2, Cont et al. 2021)
+
+    ΔBid contribution:
+        +q^b_m   if P^b_m ≥ P^b_m(prev)
+        −q^b_m(prev)  if P^b_m < P^b_m(prev)
+
+    ΔAsk contribution:
+        −q^a_m   if P^a_m ≤ P^a_m(prev)
+        +q^a_m(prev)  if P^a_m > P^a_m(prev)
+
+    Returns OFI^m = ΔBid − ΔAsk
+    """
+    def _side(prev_side, curr_side, is_bid: bool) -> float:
+        if level >= len(curr_side) or level >= len(prev_side):
+            return 0.0
+        pp, pq = prev_side[level]
+        cp, cq = curr_side[level]
+        if is_bid:
+            if cp >= pp:   return  cq
+            else:          return -pq
+        else:              # ask
+            if cp <= pp:   return -cq
+            else:          return  pq
+
+    delta_bid = _side(prev.bids, curr.bids, True)
+    delta_ask = _side(prev.asks, curr.asks, False)
+    return delta_bid - delta_ask
+
+
+# ─── Main analyzer ────────────────────────────────────────────────────────────
 
 class MarketMicrostructureAnalyzer:
     """
-    Advanced market microstructure analyzer for quantitative trading
-    Implements OFI, micro-price, VAMP and Avellaneda-Stoikov market making
+    Multi-level OFI analyzer following Cont, Cucuringu & Zhang (2021).
+
+    Usage:
+        analyzer = MarketMicrostructureAnalyzer()
+        metrics  = analyzer.update(raw_orderbook_dict)
     """
 
-    def __init__(self, max_depth: int = 10, lookback_window: int = 100):
-        self.max_depth = max_depth  # Order book depth to analyze
-        self.lookback_window = lookback_window  # Historical window for calculations
+    def __init__(self, max_depth: int = MAX_LEVELS, lookback_window: int = OFI_HISTORY):
+        self.max_depth       = max_depth
+        self.lookback_window = lookback_window
 
-        # Historical data storage
-        self.orderbook_history: deque = deque(maxlen=lookback_window)
-        self.ofi_history: deque = deque(maxlen=lookback_window)
-        self.price_history: deque = deque(maxlen=lookback_window)
+        self._snapshots: deque[LOBSnapshot]         = deque(maxlen=lookback_window)
+        self._ofi_matrix: deque[List[float]]        = deque(maxlen=PCA_WINDOW)
+        self._mid_prices:  deque[float]             = deque(maxlen=OFI_HISTORY)
+        self._ofi_I_series: deque[float]            = deque(maxlen=BETA_WINDOW + 1)
+        self._ret_series:   deque[float]            = deque(maxlen=BETA_WINDOW + 1)
 
-        # Model parameters
-        self.gamma = 0.1  # Risk aversion parameter
-        self.sigma = 0.02  # Volatility estimate
-        self.k = 1.5  # Temporary market impact parameter
-        self.A = 0.05  # Permanent market impact parameter
+        # PCA first principal vector (updated every PCA_WINDOW ticks)
+        self._pca_w1: Optional[np.ndarray] = None
+        self._pca_counter: int = 0
 
-        logger.info("🔬 Market Microstructure Analyzer initialized")
+        # Rolling PI[1] beta: r_t = α + β × ofi^I_t
+        self._beta_hat: float = 0.0
 
-    def calculate_order_flow_imbalance(
-        self, prev_snapshot: OrderBookSnapshot, curr_snapshot: OrderBookSnapshot
-    ) -> float:
+        # Avellaneda-Stoikov params
+        self._gamma  = 0.1
+        self._sigma  = 0.02
+        self._k      = 1.5
+        self._T      = 1.0
+        self._q      = 0.0        # inventory
+
+        logger.info("MarketMicrostructureAnalyzer initialised (M=%d levels)", max_depth)
+
+    # ── Public ────────────────────────────────────────────────────────────────
+
+    def update(self, raw_orderbook: Dict[str, Any]) -> MicrostructureMetrics:
+        """Process one order-book snapshot and return full metrics."""
+        snap = _build_snapshot(raw_orderbook)
+        self._snapshots.append(snap)
+        self._mid_prices.append(snap.mid_price)
+
+        ofi_ml = self._compute_multi_level_ofi(snap)
+        self._update_pca(ofi_ml.normalized)
+        self._update_beta(ofi_ml.integrated, snap.mid_price)
+
+        static_obi   = self._static_obi(snap)
+        micro_price  = self._micro_price(snap)
+        vamp         = self._vamp(snap)
+        liq_ratio    = snap.spread / snap.mid_price if snap.mid_price else 0.0
+        impact_est   = self._beta_hat * ofi_ml.integrated
+        eff_spread   = snap.spread + 2 * abs(impact_est)
+
+        # Pressure score: weighted combination of OFI¹ and static OBI
+        raw_pressure = 0.6 * np.tanh(ofi_ml.best_level / max(snap.total_bid_volume + snap.total_ask_volume, 1e-9)) \
+                     + 0.4 * static_obi
+        pressure_score = float(np.clip(raw_pressure, -1.0, 1.0))
+        pressure = "buy" if pressure_score > 0.1 else "sell" if pressure_score < -0.1 else "neutral"
+
+        return MicrostructureMetrics(
+            ofi            = ofi_ml,
+            static_obi     = static_obi,
+            micro_price    = micro_price,
+            vamp           = vamp,
+            liquidity_ratio= liq_ratio,
+            price_impact_est= impact_est,
+            effective_spread= eff_spread,
+            pressure       = pressure,
+            pressure_score = pressure_score,
+        )
+
+    def analyze_order_flow(self, snap: LOBSnapshot) -> "OrderFlowMetrics":
+        """Backward-compat wrapper — returns legacy OrderFlowMetrics."""
+        raw = {
+            "symbol": snap.symbol,
+            "bids": snap.bids,
+            "asks": snap.asks,
+        }
+        m = self.update(raw)
+        return OrderFlowMetrics(
+            ofi            = m.ofi.best_level,
+            static_obi     = m.static_obi,
+            micro_price    = m.micro_price,
+            vamp           = m.vamp,
+            liquidity_ratio= m.liquidity_ratio,
+            price_impact   = abs(m.price_impact_est),
+            effective_spread= m.effective_spread,
+        )
+
+    # ── Internal ──────────────────────────────────────────────────────────────
+
+    def _compute_multi_level_ofi(self, curr: LOBSnapshot) -> MultiLevelOFI:
+        if len(self._snapshots) < 2:
+            empty = [0.0] * self.max_depth
+            return MultiLevelOFI(levels=empty, normalized=empty, integrated=0.0, best_level=0.0)
+
+        prev = self._snapshots[-2]
+        levels = [_level_ofi(prev, curr, m) for m in range(self.max_depth)]
+
+        # Normalise by Q_M (Eq. 3): total book depth across first M levels
+        n_events = 1  # single tick = 1 event bucket
+        depth_levels = min(self.max_depth, len(curr.bids), len(curr.asks))
+        Q_M = sum(curr.bids[m][1] + curr.asks[m][1] for m in range(depth_levels)) / (2 * n_events)
+        Q_M = max(Q_M, 1e-9)
+        normalized = [v / Q_M for v in levels]
+
+        # Integrated OFI using PCA first principal component (Eq. 10)
+        if self._pca_w1 is not None:
+            w1 = self._pca_w1
+            # Pad / truncate normalized to match w1 length
+            ofi_vec = np.array(normalized[:len(w1)], dtype=float)
+            ofi_I   = float(np.dot(w1, ofi_vec) / (np.sum(np.abs(w1)) + 1e-12))
+        else:
+            # Before PCA is fitted, use equally-weighted sum
+            ofi_I = float(np.mean(normalized))
+
+        return MultiLevelOFI(
+            levels     = levels,
+            normalized = normalized,
+            integrated = ofi_I,
+            best_level = levels[0] if levels else 0.0,
+        )
+
+    def _update_pca(self, normalized: List[float]) -> None:
+        """Re-fit PCA every PCA_WINDOW ticks (rolling 30-min window per paper)."""
+        self._ofi_matrix.append(normalized)
+        self._pca_counter += 1
+        if self._pca_counter >= PCA_WINDOW and len(self._ofi_matrix) >= 30:
+            try:
+                X = np.array(list(self._ofi_matrix), dtype=float)
+                # Keep only columns that have variance
+                col_std = X.std(axis=0)
+                valid   = col_std > 1e-12
+                if valid.sum() < 2:
+                    return
+                X_v = X[:, valid]
+                pca = PCA(n_components=1)
+                pca.fit(X_v)
+                w_full = np.zeros(self.max_depth)
+                w_full[valid] = pca.components_[0]
+                self._pca_w1 = w_full
+                self._pca_counter = 0
+            except Exception as exc:
+                logger.debug("PCA refit failed: %s", exc)
+
+    def _update_beta(self, ofi_I: float, mid: float) -> None:
+        """Rolling OLS for PI[1]: r_t = α + β × ofi^I_t (Eq. 6/11)."""
+        if len(self._mid_prices) >= 2:
+            ret = (mid - list(self._mid_prices)[-2]) / list(self._mid_prices)[-2]
+            self._ofi_I_series.append(ofi_I)
+            self._ret_series.append(ret)
+            if len(self._ofi_I_series) >= BETA_WINDOW:
+                try:
+                    x = np.array(list(self._ofi_I_series), dtype=float)
+                    y = np.array(list(self._ret_series),   dtype=float)
+                    X = np.column_stack([np.ones(len(x)), x])
+                    coeffs, *_ = np.linalg.lstsq(X, y, rcond=None)
+                    self._beta_hat = float(coeffs[1])
+                except Exception:
+                    pass
+
+    def _static_obi(self, snap: LOBSnapshot) -> float:
+        tot = snap.total_bid_volume + snap.total_ask_volume
+        return (snap.total_bid_volume - snap.total_ask_volume) / tot if tot else 0.0
+
+    def _micro_price(self, snap: LOBSnapshot) -> float:
+        """Volume-weighted mid at best level."""
+        if not snap.bids or not snap.asks:
+            return snap.mid_price
+        bp, bq = snap.bids[0]
+        ap, aq = snap.asks[0]
+        denom = bq + aq
+        return (aq * bp + bq * ap) / denom if denom else snap.mid_price
+
+    def _vamp(self, snap: LOBSnapshot) -> float:
         """
-        Calculate Order Flow Imbalance (OFI)
-        OFI = ΔBid_volume - ΔAsk_volume
-
-        Positive OFI indicates net buying pressure
-        Negative OFI indicates net selling pressure
+        Multi-level volume-adjusted mid price.
+        Each level weighted by 1/(i+1) to down-weight deeper levels,
+        then cross-weighted (bid price × ask weight + ask price × bid weight).
         """
+        n = min(self.max_depth, len(snap.bids), len(snap.asks))
+        if n == 0:
+            return snap.mid_price
+        wb_sum = wa_sum = 0.0
+        pb_wav = pa_wav = 0.0
+        for i in range(n):
+            bp, bq = snap.bids[i]
+            ap, aq = snap.asks[i]
+            w = 1.0 / (i + 1)
+            wb = bq * w;  wa = aq * w
+            pb_wav += bp * wb;  wb_sum += wb
+            pa_wav += ap * wa;  wa_sum += wa
+        if wb_sum + wa_sum == 0:
+            return snap.mid_price
+        # cross-weight
+        vamp = (pb_wav * wa_sum + pa_wav * wb_sum) / (wb_sum * wa_sum + wb_sum * wa_sum)
+        return vamp if np.isfinite(vamp) else snap.mid_price
+
+    # ── Avellaneda-Stoikov ────────────────────────────────────────────────────
+
+    def avellaneda_quotes(
+        self, mid: float, t_remaining: float = 0.5
+    ) -> Tuple[float, float]:
+        """Return (optimal_bid, optimal_ask) from A-S model."""
+        r = mid - self._q * self._gamma * (self._sigma ** 2) * t_remaining
+        delta = (self._gamma * self._sigma ** 2 * t_remaining
+                 + 2 / self._gamma * np.log(1 + self._gamma / self._k))
+        bid = r - delta / 2
+        ask = r + delta / 2
+        return round(bid, 8), round(ask, 8)
+
+    def get_inventory_state(self, mid: float) -> InventoryState:
+        bid, ask = self.avellaneda_quotes(mid)
+        risk = float(np.exp(abs(self._q) / 10) - 1)
+        return InventoryState(
+            position          = self._q,
+            cash              = 0.0,
+            reservation_price = mid - self._q * self._gamma * self._sigma ** 2 * 0.5,
+            optimal_bid       = bid,
+            optimal_ask       = ask,
+            inventory_risk    = risk,
+        )
+
+
+# ─── Async wrapper — fetches live data from Binance WS ────────────────────────
+
+_analyzer_cache: Dict[str, MarketMicrostructureAnalyzer] = {}
+
+
+async def analyze_microstructure_live(
+    symbol: str,
+    binance_ws,
+    depth: int = MAX_LEVELS,
+) -> Dict[str, Any]:
+    """
+    Fetch real order-book snapshot from Binance WS service, run full
+    microstructure analysis, return serialisable dict.
+    """
+    sym = symbol.replace("/", "").upper()
+
+    # Get or create per-symbol analyzer
+    if sym not in _analyzer_cache:
+        _analyzer_cache[sym] = MarketMicrostructureAnalyzer(max_depth=depth)
+    analyzer = _analyzer_cache[sym]
+
+    # Fetch live order book
+    ob_raw = None
+    try:
+        snapshot = await binance_ws.fetch_orderbook_snapshot(sym, limit=depth * 2)
+        if snapshot and hasattr(snapshot, 'bids'):
+            ob_raw = {
+                "symbol": symbol,
+                "bids": [[p, q] for p, q in snapshot.bids],
+                "asks": [[p, q] for p, q in snapshot.asks],
+            }
+    except Exception:
+        pass
+
+    if not ob_raw:
+        # Fallback: try cached WS orderbook
         try:
-            # Calculate volume changes at best bid/ask
-            prev_best_bid = prev_snapshot.bids[0] if prev_snapshot.bids else (0, 0)
-            curr_best_bid = curr_snapshot.bids[0] if curr_snapshot.bids else (0, 0)
+            cached = binance_ws.get_orderbook(sym)
+            if cached and hasattr(cached, 'bids'):
+                ob_raw = {
+                    "symbol": symbol,
+                    "bids": [[p, q] for p, q in cached.bids],
+                    "asks": [[p, q] for p, q in cached.asks],
+                }
+            elif isinstance(cached, dict):
+                ob_raw = cached
+                ob_raw["symbol"] = symbol
+        except Exception:
+            pass
 
-            prev_best_ask = prev_snapshot.asks[0] if prev_snapshot.asks else (0, 0)
-            curr_best_ask = curr_snapshot.asks[0] if curr_snapshot.asks else (0, 0)
+    ob = ob_raw
+    if not ob or not ob.get("bids"):
+        return {"error": "order_book_unavailable", "symbol": symbol}
 
-            # Bid side changes
-            delta_bid_volume = 0
-            if prev_best_bid[0] == curr_best_bid[0]:  # Same price level
-                delta_bid_volume = curr_best_bid[1] - prev_best_bid[1]
-            elif curr_best_bid[0] > prev_best_bid[0]:  # Price improvement
-                delta_bid_volume = curr_best_bid[1]
-            else:  # Price deterioration
-                delta_bid_volume = -prev_best_bid[1]
+    ob["symbol"] = symbol
+    metrics = analyzer.update(ob)
 
-            # Ask side changes
-            delta_ask_volume = 0
-            if prev_best_ask[0] == curr_best_ask[0]:  # Same price level
-                delta_ask_volume = curr_best_ask[1] - prev_best_ask[1]
-            elif curr_best_ask[0] < prev_best_ask[0]:  # Price improvement
-                delta_ask_volume = curr_best_ask[1]
-            else:  # Price deterioration
-                delta_ask_volume = -prev_best_ask[1]
+    mid   = metrics.vamp
+    bid_q, ask_q = analyzer.avellaneda_quotes(mid)
 
-            ofi = delta_bid_volume - delta_ask_volume
+    return {
+        "symbol":          symbol,
+        "timestamp":       datetime.now().isoformat(),
+        "mid_price":       mid,
+        "micro_price":     round(metrics.micro_price, 8),
+        "vamp":            round(metrics.vamp, 8),
+        "spread":          round((ob["asks"][0][0] if ob["asks"] else 0) - (ob["bids"][0][0] if ob["bids"] else 0), 8),
+        "ofi": {
+            "best_level":  round(metrics.ofi.best_level, 6),
+            "integrated":  round(metrics.ofi.integrated, 6),
+            "levels":      [round(v, 6) for v in metrics.ofi.levels],
+            "normalized":  [round(v, 6) for v in metrics.ofi.normalized],
+        },
+        "static_obi":      round(metrics.static_obi, 4),
+        "liquidity_ratio": round(metrics.liquidity_ratio, 6),
+        "price_impact_est":round(metrics.price_impact_est, 8),
+        "effective_spread":round(metrics.effective_spread, 8),
+        "pressure": {
+            "direction": metrics.pressure,
+            "score":     round(metrics.pressure_score, 4),
+        },
+        "avellaneda_stoikov": {
+            "optimal_bid": round(bid_q, 8),
+            "optimal_ask": round(ask_q, 8),
+        },
+    }
 
-            return ofi
 
-        except Exception as e:
-            logger.error(f"Error calculating OFI: {str(e)}")
-            return 0.0
+# ─── Backward-compat shims ────────────────────────────────────────────────────
 
-    def calculate_static_obi(self, snapshot: OrderBookSnapshot) -> float:
-        """
-        Calculate Static Order Book Imbalance
-        OBI = (bid_volume - ask_volume) / (bid_volume + ask_volume)
-        """
-        try:
-            bid_volume = snapshot.total_bid_volume
-            ask_volume = snapshot.total_ask_volume
-
-            if bid_volume + ask_volume == 0:
-                return 0.0
-
-            obi = (bid_volume - ask_volume) / (bid_volume + ask_volume)
-            return obi
-
-        except Exception as e:
-            logger.error(f"Error calculating OBI: {str(e)}")
-            return 0.0
-
-    def calculate_micro_price(self, snapshot: OrderBookSnapshot) -> float:
-        """
-        Calculate Micro Price - Volume weighted mid price
-        μ = (ask_vol × bid_price + bid_vol × ask_price) / (bid_vol + ask_vol)
-        """
-        try:
-            if not snapshot.bids or not snapshot.asks:
-                return snapshot.mid_price
-
-            best_bid_price, best_bid_vol = snapshot.bids[0]
-            best_ask_price, best_ask_vol = snapshot.asks[0]
-
-            if best_bid_vol + best_ask_vol == 0:
-                return snapshot.mid_price
-
-            micro_price = (
-                best_ask_vol * best_bid_price + best_bid_vol * best_ask_price
-            ) / (best_bid_vol + best_ask_vol)
-
-            return micro_price
-
-        except Exception as e:
-            logger.error(f"Error calculating micro price: {str(e)}")
-            return snapshot.mid_price
-
-    def calculate_vamp(self, snapshot: OrderBookSnapshot) -> float:
-        """
-        Calculate Volume Adjusted Mid Price (VAMP)
-        More sophisticated fair value calculation considering order book depth
-        """
-        try:
-            if not snapshot.bids or not snapshot.asks:
-                return snapshot.mid_price
-
-            # Weighted average of multiple levels
-            weighted_bid_sum = 0
-            weighted_ask_sum = 0
-            total_bid_weight = 0
-            total_ask_weight = 0
-
-            # Consider up to max_depth levels
-            max_levels = min(self.max_depth, len(snapshot.bids), len(snapshot.asks))
-
-            for i in range(max_levels):
-                bid_price, bid_vol = snapshot.bids[i]
-                ask_price, ask_vol = snapshot.asks[i]
-
-                # Distance-weighted volumes (closer prices get higher weight)
-                bid_weight = bid_vol / (i + 1)
-                ask_weight = ask_vol / (i + 1)
-
-                weighted_bid_sum += bid_price * bid_weight
-                weighted_ask_sum += ask_price * ask_weight
-                total_bid_weight += bid_weight
-                total_ask_weight += ask_weight
-
-            if total_bid_weight + total_ask_weight == 0:
-                return snapshot.mid_price
-
-            vamp = (
-                weighted_bid_sum * total_ask_weight
-                + weighted_ask_sum * total_bid_weight
-            ) / (
-                total_bid_weight * total_ask_weight
-                + total_bid_weight * total_ask_weight
-            )
-
-            return vamp if not np.isnan(vamp) else snapshot.mid_price
-
-        except Exception as e:
-            logger.error(f"Error calculating VAMP: {str(e)}")
-            return snapshot.mid_price
-
-    def calculate_price_impact(
-        self, volume: float, snapshot: OrderBookSnapshot
-    ) -> float:
-        """
-        Estimate price impact for a given trade volume
-        Using square-root impact model: Impact = k * sqrt(volume / avg_volume)
-        """
-        try:
-            if len(self.price_history) < 10:
-                return 0.0
-
-            # Calculate average volume from recent history
-            recent_volumes = [
-                snap.total_bid_volume + snap.total_ask_volume
-                for snap in list(self.orderbook_history)[-10:]
-            ]
-            avg_volume = np.mean(recent_volumes) if recent_volumes else 1000
-
-            # Square-root impact model
-            normalized_volume = abs(volume) / avg_volume if avg_volume > 0 else 0
-            impact = self.k * np.sqrt(normalized_volume) * snapshot.spread
-
-            return impact
-
-        except Exception as e:
-            logger.error(f"Error calculating price impact: {str(e)}")
-            return 0.0
-
-    def calculate_liquidity_ratio(self, snapshot: OrderBookSnapshot) -> float:
-        """
-        Calculate liquidity ratio - spread relative to mid price
-        Higher ratio indicates lower liquidity
-        """
-        try:
-            if snapshot.mid_price == 0:
-                return float("inf")
-
-            liquidity_ratio = snapshot.spread / snapshot.mid_price
-            return liquidity_ratio
-
-        except Exception as e:
-            logger.error(f"Error calculating liquidity ratio: {str(e)}")
-            return float("inf")
-
-    def analyze_order_flow(self, snapshot: OrderBookSnapshot) -> OrderFlowMetrics:
-        """
-        Comprehensive order flow analysis
-        """
-        try:
-            # Add current snapshot to history
-            self.orderbook_history.append(snapshot)
-            self.price_history.append(snapshot.mid_price)
-
-            # Calculate OFI (need previous snapshot)
-            ofi = 0.0
-            if len(self.orderbook_history) >= 2:
-                prev_snapshot = self.orderbook_history[-2]
-                ofi = self.calculate_order_flow_imbalance(prev_snapshot, snapshot)
-                self.ofi_history.append(ofi)
-
-            # Calculate other metrics
-            static_obi = self.calculate_static_obi(snapshot)
-            micro_price = self.calculate_micro_price(snapshot)
-            vamp = self.calculate_vamp(snapshot)
-            liquidity_ratio = self.calculate_liquidity_ratio(snapshot)
-
-            # Estimate price impact for standard trade size (1% of book volume)
-            standard_volume = (
-                snapshot.total_bid_volume + snapshot.total_ask_volume
-            ) * 0.01
-            price_impact = self.calculate_price_impact(standard_volume, snapshot)
-
-            # Calculate effective spread (includes price impact)
-            effective_spread = snapshot.spread + 2 * price_impact
-
-            metrics = OrderFlowMetrics(
-                ofi=ofi,
-                static_obi=static_obi,
-                micro_price=micro_price,
-                vamp=vamp,
-                liquidity_ratio=liquidity_ratio,
-                price_impact=price_impact,
-                effective_spread=effective_spread,
-            )
-
-            return metrics
-
-        except Exception as e:
-            logger.error(f"Error in order flow analysis: {str(e)}")
-            return OrderFlowMetrics(
-                ofi=0.0,
-                static_obi=0.0,
-                micro_price=snapshot.mid_price,
-                vamp=snapshot.mid_price,
-                liquidity_ratio=0.0,
-                price_impact=0.0,
-                effective_spread=snapshot.spread,
-            )
+@dataclass
+class OrderFlowMetrics:
+    ofi:             float
+    static_obi:      float
+    micro_price:     float
+    vamp:            float
+    liquidity_ratio: float
+    price_impact:    float
+    effective_spread:float
 
 
 class AvellanedaStoimarketMaker:
-    """
-    Market Making using Avellaneda-Stoikov model
-    Implements optimal bid/ask placement with inventory risk management
-    """
+    """Thin backward-compat wrapper."""
+    def __init__(self, gamma=0.1, k=1.5, sigma=0.02, T=1.0, tick_size=0.01):
+        self._a = MarketMicrostructureAnalyzer()
+        self._a._gamma = gamma; self._a._k = k
+        self._a._sigma = sigma; self._a._T = T
+        self.max_inventory = 10.0
+        self.q = 0.0
 
-    def __init__(
-        self,
-        gamma: float = 0.1,  # Risk aversion
-        k: float = 1.5,  # Temporary impact
-        sigma: float = 0.02,  # Volatility
-        T: float = 1.0,  # Time horizon (hours)
-        tick_size: float = 0.01,
-    ):
-        self.gamma = gamma
-        self.k = k
-        self.sigma = sigma
-        self.T = T
-        self.tick_size = tick_size
+    def calculate_optimal_quotes(self, mid: float, t: float = 0.0) -> Tuple[float, float]:
+        return self._a.avellaneda_quotes(mid, self._a._T - t)
 
-        # Inventory tracking
-        self.q = 0.0  # Current inventory
-        self.cash = 0.0
-        self.max_inventory = 10.0  # Maximum allowed inventory
-
-        logger.info("🏭 Avellaneda-Stoikov Market Maker initialized")
-
-    def calculate_reservation_price(
-        self,
-        s: float,  # Mid price
-        q: float,  # Inventory
-        t: float,  # Time remaining
-    ) -> float:
-        """
-        Calculate reservation price
-        r = s - q * γ * σ² * (T - t)
-        """
-        if t >= self.T:
-            return s
-
-        reservation_price = s - q * self.gamma * (self.sigma**2) * (self.T - t)
-        return reservation_price
-
-    def calculate_optimal_spread(
-        self, gamma: float, sigma: float, k: float, t: float
-    ) -> float:
-        """
-        Calculate optimal bid-ask spread
-        δ = γσ²(T-t) + 2/γ * ln(1 + γ/k)
-        """
-        if t >= self.T:
-            return 2 / self.gamma * np.log(1 + self.gamma / k)
-
-        time_component = self.gamma * (sigma**2) * (self.T - t)
-        impact_component = 2 / self.gamma * np.log(1 + self.gamma / k)
-
-        optimal_spread = time_component + impact_component
-        return max(optimal_spread, self.tick_size)
-
-    def calculate_optimal_quotes(
-        self, mid_price: float, current_time: float = 0.0
-    ) -> Tuple[float, float]:
-        """
-        Calculate optimal bid and ask prices
-        """
-        try:
-            time_remaining = max(self.T - current_time, 0.01)
-
-            # Calculate reservation price
-            reservation_price = self.calculate_reservation_price(
-                mid_price, self.q, time_remaining
-            )
-
-            # Calculate optimal spread
-            optimal_spread = self.calculate_optimal_spread(
-                self.gamma, self.sigma, self.k, time_remaining
-            )
-
-            # Optimal quotes
-            delta_bid = optimal_spread / 2
-            delta_ask = optimal_spread / 2
-
-            # Adjust for inventory skew
-            if self.q > 0:  # Long inventory - want to sell
-                delta_ask *= 0.8  # More aggressive selling
-                delta_bid *= 1.2  # Less aggressive buying
-            elif self.q < 0:  # Short inventory - want to buy
-                delta_bid *= 0.8  # More aggressive buying
-                delta_ask *= 1.2  # Less aggressive selling
-
-            optimal_bid = reservation_price - delta_bid
-            optimal_ask = reservation_price + delta_ask
-
-            # Round to tick size
-            optimal_bid = round(optimal_bid / self.tick_size) * self.tick_size
-            optimal_ask = round(optimal_ask / self.tick_size) * self.tick_size
-
-            return optimal_bid, optimal_ask
-
-        except Exception as e:
-            logger.error(f"Error calculating optimal quotes: {str(e)}")
-            return mid_price * 0.999, mid_price * 1.001
-
-    def update_inventory(self, trade_size: float, trade_price: float):
-        """
-        Update inventory after a trade
-        Positive trade_size = bought (long inventory increase)
-        Negative trade_size = sold (long inventory decrease)
-        """
-        self.q += trade_size
-        self.cash -= trade_size * trade_price
-
-        # Log inventory warning if approaching limits
-        if abs(self.q) > self.max_inventory * 0.8:
-            logger.warning(f"⚠️ High inventory exposure: {self.q:.4f}")
+    def get_inventory_state(self, mid: float) -> InventoryState:
+        return self._a.get_inventory_state(mid)
 
     def calculate_inventory_risk(self) -> float:
-        """
-        Calculate inventory risk metric
-        Risk increases exponentially with inventory size
-        """
-        normalized_inventory = abs(self.q) / self.max_inventory
-        risk = np.exp(normalized_inventory) - 1
-        return risk
-
-    def get_inventory_state(self, mid_price: float) -> InventoryState:
-        """
-        Get current inventory state and optimal quotes
-        """
-        try:
-            reservation_price = self.calculate_reservation_price(mid_price, self.q, 0.5)
-            optimal_bid, optimal_ask = self.calculate_optimal_quotes(mid_price)
-            inventory_risk = self.calculate_inventory_risk()
-
-            return InventoryState(
-                position=self.q,
-                cash=self.cash,
-                reservation_price=reservation_price,
-                optimal_bid=optimal_bid,
-                optimal_ask=optimal_ask,
-                inventory_risk=inventory_risk,
-            )
-
-        except Exception as e:
-            logger.error(f"Error getting inventory state: {str(e)}")
-            return InventoryState(
-                position=self.q,
-                cash=self.cash,
-                reservation_price=mid_price,
-                optimal_bid=mid_price * 0.999,
-                optimal_ask=mid_price * 1.001,
-                inventory_risk=0.0,
-            )
-
-
-def create_orderbook_snapshot(orderbook_data: Dict[str, Any]) -> OrderBookSnapshot:
-    """
-    Create OrderBookSnapshot from exchange data
-    """
-    try:
-        bids = [
-            (float(price), float(size)) for price, size in orderbook_data["bids"][:10]
-        ]
-        asks = [
-            (float(price), float(size)) for price, size in orderbook_data["asks"][:10]
-        ]
-
-        if not bids or not asks:
-            raise ValueError("Empty order book")
-
-        best_bid = bids[0][0]
-        best_ask = asks[0][0]
-        mid_price = (best_bid + best_ask) / 2
-        spread = best_ask - best_bid
-
-        total_bid_volume = sum(size for _, size in bids)
-        total_ask_volume = sum(size for _, size in asks)
-
-        return OrderBookSnapshot(
-            timestamp=datetime.now(),
-            symbol=orderbook_data.get("symbol", "Unknown"),
-            bids=bids,
-            asks=asks,
-            mid_price=mid_price,
-            spread=spread,
-            total_bid_volume=total_bid_volume,
-            total_ask_volume=total_ask_volume,
-        )
-
-    except Exception as e:
-        logger.error(f"Error creating orderbook snapshot: {str(e)}")
-        raise
+        return float(np.exp(abs(self._a._q) / self.max_inventory) - 1)

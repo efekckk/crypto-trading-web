@@ -9,21 +9,23 @@ import axios from 'axios'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface Signal {
-  id:          number
-  timestamp:   string
-  type:        'long' | 'short'
-  entry:       number
-  sl:          number
-  tp1:         number
-  tp2:         number
-  sl_pct:      number
-  tp1_pct:     number
-  tp2_pct:     number
-  outcome:     'tp1' | 'tp2' | 'sl' | 'open'
-  exit_price:  number | null
-  exit_candle: number | null
-  pnl_pct:     number
-  rr:          number
+  id:               number
+  timestamp:        string
+  type:             'long' | 'short'
+  entry:            number
+  sl:               number
+  tp1:              number
+  tp2:              number
+  sl_pct:           number
+  tp1_pct:          number
+  tp2_pct:          number
+  outcome:          'tp1' | 'tp2' | 'sl' | 'open'
+  exit_price:       number | null
+  exit_candle:      number | null
+  pnl_pct:          number
+  rr:               number
+  confluence_score: number
+  sources:          string[]
 }
 
 interface EquityPoint {
@@ -223,11 +225,11 @@ const SignalPerformance: React.FC<SignalPerformanceProps> = ({
         {/* Table header */}
         <Box sx={{
           display: 'grid',
-          gridTemplateColumns: '90px 50px 80px 80px 80px 80px 55px 60px',
+          gridTemplateColumns: '86px 46px 76px 76px 76px 50px 58px 70px',
           px: 1, py: 0.4, borderBottom: '1px solid #0f1c2e',
           borderTop: '1px solid #0f1c2e', flexShrink: 0,
         }}>
-          {['Tarih', 'Yön', 'Giriş', 'SL', 'TP1', 'TP2', 'R:R', 'Sonuç / PnL'].map(h => (
+          {['Tarih', 'Yön', 'Giriş', 'SL', 'TP1', 'R:R', 'Score', 'Sonuç'].map(h => (
             <Typography key={h} sx={{ color: '#2a3d52', fontSize: '9px', letterSpacing: 0.5 }}>{h}</Typography>
           ))}
         </Box>
@@ -239,18 +241,18 @@ const SignalPerformance: React.FC<SignalPerformanceProps> = ({
           '&::-webkit-scrollbar-thumb': { background: '#1e2a3a', borderRadius: 2 },
         }}>
           {recentSignals.map(sig => (
+            <Box key={sig.id}>
             <Box
-              key={sig.id}
-              onMouseEnter={() => setHovered(sig)}
-              onMouseLeave={() => setHovered(null)}
+              onClick={() => setHovered(hovered?.id === sig.id ? null : sig)}
               sx={{
                 display: 'grid',
-                gridTemplateColumns: '90px 50px 80px 80px 80px 80px 55px 60px',
+                gridTemplateColumns: '86px 46px 76px 76px 76px 50px 58px 70px',
                 px: 1, py: 0.5,
-                background: hovered?.id === sig.id ? 'rgba(255,255,255,0.04)' : 'transparent',
+                background: hovered?.id === sig.id ? 'rgba(255,255,255,0.05)' : 'transparent',
                 borderBottom: '1px solid rgba(255,255,255,0.025)',
-                cursor: 'default',
+                cursor: 'pointer',
                 borderLeft: `2px solid ${sig.type === 'long' ? '#26a69a' : '#ef5350'}`,
+                '&:hover': { background: 'rgba(255,255,255,0.03)' },
               }}
             >
               {/* Tarih */}
@@ -288,26 +290,33 @@ const SignalPerformance: React.FC<SignalPerformanceProps> = ({
                 </Typography>
               </Box>
 
-              {/* TP2 */}
-              <Box>
-                <Typography sx={{ color: '#00e676', fontSize: '10px', fontFamily: 'monospace' }}>
-                  {fp(sig.tp2, 0)}
-                </Typography>
-                <Typography sx={{ color: '#3a5268', fontSize: '8px' }}>
-                  +{sig.tp2_pct.toFixed(2)}%
-                </Typography>
-              </Box>
-
               {/* R:R */}
               <Typography sx={{
                 color: sig.rr >= 1.5 ? '#26a69a' : sig.rr >= 1 ? '#ff9800' : '#ef5350',
-                fontSize: '10px', fontFamily: 'monospace',
+                fontSize: '10px', fontFamily: 'monospace', alignSelf: 'center',
               }}>
                 1:{sig.rr}
               </Typography>
 
+              {/* Confluence Score */}
+              <Box sx={{ alignSelf: 'center' }}>
+                <Box sx={{
+                  width: 36, height: 36, borderRadius: '50%',
+                  border: `2px solid ${(sig.confluence_score??0) >= 60 ? '#26a69a' : (sig.confluence_score??0) >= 40 ? '#ff9800' : '#445566'}`,
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  background: 'rgba(0,0,0,0.3)',
+                }}>
+                  <Typography sx={{
+                    fontSize: '9px', fontWeight: 700,
+                    color: (sig.confluence_score??0) >= 60 ? '#26a69a' : (sig.confluence_score??0) >= 40 ? '#ff9800' : '#445566',
+                  }}>
+                    {sig.confluence_score ?? 0}
+                  </Typography>
+                </Box>
+              </Box>
+
               {/* Sonuç */}
-              <Box sx={{ display: 'flex', flexDirection: 'column' }}>
+              <Box sx={{ display: 'flex', flexDirection: 'column', alignSelf: 'center' }}>
                 <Typography sx={{ color: OUTCOME_COLOR[sig.outcome], fontSize: '9px', fontWeight: 700 }}>
                   {OUTCOME_LABEL[sig.outcome]}
                 </Typography>
@@ -318,6 +327,36 @@ const SignalPerformance: React.FC<SignalPerformanceProps> = ({
                   {sig.pnl_pct >= 0 ? '+' : ''}{sig.pnl_pct.toFixed(2)}%
                 </Typography>
               </Box>
+            </Box>
+
+            {/* Expanded detail — sources */}
+            {hovered?.id === sig.id && (sig.sources ?? []).length > 0 && (
+              <Box sx={{
+                px: 2, py: 0.8, background: 'rgba(0,212,255,0.04)',
+                borderBottom: '1px solid #0f1c2e', borderLeft: `2px solid ${sig.type === 'long' ? '#26a69a' : '#ef5350'}`,
+              }}>
+                <Typography sx={{ color: '#3a5268', fontSize: '9px', mb: 0.4, letterSpacing: 0.5 }}>
+                  CONFLUENCE SOURCES
+                </Typography>
+                {(sig.sources ?? []).map((src, i) => (
+                  <Box key={i} sx={{ display: 'flex', alignItems: 'center', gap: 0.5, mb: 0.3 }}>
+                    <Box sx={{ width: 4, height: 4, borderRadius: '50%', background: '#26a69a', flexShrink: 0 }} />
+                    <Typography sx={{ color: '#556677', fontSize: '10px' }}>{src}</Typography>
+                  </Box>
+                ))}
+                <Box sx={{ display: 'flex', gap: 2, mt: 0.5 }}>
+                  <Typography sx={{ color: '#3a5268', fontSize: '9px' }}>
+                    SL: {fp(sig.sl, 0)} (-{sig.sl_pct.toFixed(2)}%)
+                  </Typography>
+                  <Typography sx={{ color: '#3a5268', fontSize: '9px' }}>
+                    TP1: {fp(sig.tp1, 0)} (+{sig.tp1_pct.toFixed(2)}%)
+                  </Typography>
+                  <Typography sx={{ color: '#3a5268', fontSize: '9px' }}>
+                    TP2: {fp(sig.tp2, 0)} (+{sig.tp2_pct.toFixed(2)}%)
+                  </Typography>
+                </Box>
+              </Box>
+            )}
             </Box>
           ))}
         </Box>

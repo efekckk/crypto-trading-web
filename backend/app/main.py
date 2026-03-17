@@ -487,50 +487,124 @@ async def get_signal_performance(
             df[col] = df[col].astype(float)
 
         signals = []
-        window = 30   # candles to look for OB pattern
+        window = 40   # wider window for AMD pattern
 
         for i in range(window, len(df) - 5):
-            seg = df.iloc[i - window: i + 1]
-            closes = seg["close"].values
-            highs  = seg["high"].values
-            lows   = seg["low"].values
-            vols   = seg["volume"].values
+            seg    = df.iloc[i - window: i + 1]
+            closes = seg["close"].values.astype(float)
+            highs  = seg["high"].values.astype(float)
+            lows   = seg["low"].values.astype(float)
 
             # ATR
             trs = [highs[j] - lows[j] if j == 0
-                   else max(highs[j] - lows[j], abs(highs[j] - closes[j-1]), abs(lows[j] - closes[j-1]))
+                   else max(highs[j]-lows[j], abs(highs[j]-closes[j-1]), abs(lows[j]-closes[j-1]))
                    for j in range(len(closes))]
             atr = float(np.mean(trs[-14:]))
-
-            last = seg.iloc[-1]
-            body  = abs(float(last["close"]) - float(last["open"]))
-            rng   = float(last["high"]) - float(last["low"])
-            if rng == 0:
+            if atr == 0:
                 continue
-            body_ratio = body / rng
 
-            sig_type = None
-            if (float(last["close"]) > float(last["open"])   # bullish OB
-                    and body_ratio > 0.65
-                    and all(float(df.iloc[i + k]["close"]) > float(last["low"]) for k in range(1, min(4, len(df)-i-1)))):
-                sig_type = "long"
-            elif (float(last["close"]) < float(last["open"]) # bearish OB
-                    and body_ratio > 0.65
-                    and all(float(df.iloc[i + k]["close"]) < float(last["high"]) for k in range(1, min(4, len(df)-i-1)))):
-                sig_type = "short"
+            last   = seg.iloc[-1]
+            prev   = seg.iloc[-2]
+            cp     = float(last["close"])
+
+            sources          = []
+            confluence_score = 0
+            sig_type         = None
+            entry            = cp
+
+            # ── AMD Pattern: Accumulation → Manipulation Sweep → Entry ────────
+            # Step 1: Find accumulation range in this window
+            best_accum = None
+            for acc_start in range(0, len(seg) - 8):
+                acc_seg   = seg.iloc[acc_start:]
+                acc_high  = float(acc_seg["high"].max())
+                acc_low   = float(acc_seg["low"].min())
+                acc_range = acc_high - acc_low
+                if acc_range < atr * 3 and len(acc_seg) >= 8:
+                    viols = sum(
+                        1 for k in range(len(acc_seg))
+                        if float(acc_seg.iloc[k]["high"]) > acc_high + atr * 0.5
+                        or float(acc_seg.iloc[k]["low"])  < acc_low  - atr * 0.5
+                    )
+                    if viols <= len(acc_seg) * 0.15:
+                        if best_accum is None or len(acc_seg) > best_accum["count"]:
+                            best_accum = {"high": acc_high, "low": acc_low, "count": len(acc_seg)}
+
+            # Step 2: Manipulation sweep
+            if best_accum:
+                a_high = best_accum["high"]
+                a_low  = best_accum["low"]
+                prev_l = float(prev["low"])
+                prev_h = float(prev["high"])
+
+                # Bearish sweep (stop hunt below accum) → LONG
+                if prev_l < a_low - atr * 0.1 and float(last["close"]) > a_low:
+                    sig_type = "long"
+                    entry    = float(last["close"])
+                    sources.append(f"AMD: Manipulation sweep ↓${prev_l:.0f} (accum low ${a_low:.0f})")
+                    confluence_score += 40
+
+                # Bullish sweep (stop hunt above accum) → SHORT
+                elif prev_h > a_high + atr * 0.1 and float(last["close"]) < a_high:
+                    sig_type = "short"
+                    entry    = float(last["close"])
+                    sources.append(f"AMD: Manipulation sweep ↑${prev_h:.0f} (accum high ${a_high:.0f})")
+                    confluence_score += 40
+
+                if sig_type:
+                    sources.append(f"Accumulation: {best_accum['count']} candles range=${a_high-a_low:.0f}")
+                    confluence_score += 20
+
+            # ── Fallback: Order Block pattern ─────────────────────────────────
+            if not sig_type:
+                last_body   = abs(float(last["close"]) - float(last["open"]))
+                last_range  = float(last["high"]) - float(last["low"])
+                body_ratio  = last_body / last_range if last_range > 0 else 0
+
+                if (float(last["close"]) > float(last["open"])
+                        and body_ratio > 0.55
+                        and all(float(df.iloc[i+k]["close"]) > float(last["low"])
+                                for k in range(1, min(3, len(df)-i-1)))):
+                    sig_type = "long"
+                    entry    = (float(last["high"]) + float(last["low"])) / 2
+                    sources.append(f"OB: Bullish order block (body ratio {body_ratio:.0%})")
+                    confluence_score += 25
+
+                elif (float(last["close"]) < float(last["open"])
+                        and body_ratio > 0.55
+                        and all(float(df.iloc[i+k]["close"]) < float(last["high"])
+                                for k in range(1, min(3, len(df)-i-1)))):
+                    sig_type = "short"
+                    entry    = (float(last["high"]) + float(last["low"])) / 2
+                    sources.append(f"OB: Bearish order block (body ratio {body_ratio:.0%})")
+                    confluence_score += 25
 
             if sig_type is None:
                 continue
 
-            entry = (float(last["high"]) + float(last["low"])) / 2
+            # Volume confirmation
+            avg_vol = float(np.mean(closes[-10:]))  # proxy
+            last_vol = float(last["volume"])
+            seg_avg_vol = float(seg["volume"].mean())
+            if last_vol > seg_avg_vol * 1.3:
+                sources.append(f"Volume: elevated ({last_vol/seg_avg_vol:.1f}x avg)")
+                confluence_score += 15
+
+            # Session bonus (rough UTC hour check)
+            hour = pd.Timestamp(last["timestamp"]).hour
+            if 7 <= hour <= 11 or 13 <= hour <= 17:  # London/NY overlap
+                sources.append("Session: London/NY active")
+                confluence_score += 10
+
+            # TP/SL calculation
             if sig_type == "long":
-                sl   = float(last["low"])  - atr * 0.5
-                tp1  = entry + abs(entry - sl) * 1.5
-                tp2  = entry + abs(entry - sl) * 3.0
+                sl      = entry - atr * 1.0
+                tp1     = entry + abs(entry - sl) * 1.5
+                tp2     = entry + abs(entry - sl) * 3.0
             else:
-                sl   = float(last["high"]) + atr * 0.5
-                tp1  = entry - abs(sl - entry) * 1.5
-                tp2  = entry - abs(sl - entry) * 3.0
+                sl      = entry + atr * 1.0
+                tp1     = entry - abs(sl - entry) * 1.5
+                tp2     = entry - abs(sl - entry) * 3.0
 
             sl_pct  = abs(entry - sl)   / entry * 100
             tp1_pct = abs(tp1  - entry) / entry * 100
@@ -575,21 +649,23 @@ async def get_signal_performance(
                           else ((entry - last_close) / entry * 100)
 
             signals.append({
-                "id":           len(signals) + 1,
-                "timestamp":    last["timestamp"].isoformat(),
-                "type":         sig_type,
-                "entry":        round(entry, 4),
-                "sl":           round(sl, 4),
-                "tp1":          round(tp1, 4),
-                "tp2":          round(tp2, 4),
-                "sl_pct":       round(sl_pct, 3),
-                "tp1_pct":      round(tp1_pct, 3),
-                "tp2_pct":      round(tp2_pct, 3),
-                "outcome":      outcome,
-                "exit_price":   round(exit_price, 4) if exit_price else None,
-                "exit_candle":  exit_candle,
-                "pnl_pct":      round(pnl_pct, 3),
-                "rr":           round(tp1_pct / sl_pct, 2) if sl_pct > 0 else 0,
+                "id":               len(signals) + 1,
+                "timestamp":        last["timestamp"].isoformat(),
+                "type":             sig_type,
+                "entry":            round(entry, 4),
+                "sl":               round(sl, 4),
+                "tp1":              round(tp1, 4),
+                "tp2":              round(tp2, 4),
+                "sl_pct":           round(sl_pct, 3),
+                "tp1_pct":          round(tp1_pct, 3),
+                "tp2_pct":          round(tp2_pct, 3),
+                "outcome":          outcome,
+                "exit_price":       round(exit_price, 4) if exit_price else None,
+                "exit_candle":      exit_candle,
+                "pnl_pct":          round(pnl_pct, 3),
+                "rr":               round(tp1_pct / sl_pct, 2) if sl_pct > 0 else 0,
+                "confluence_score": min(confluence_score, 100),
+                "sources":          sources,
             })
 
         # Keep only most recent 60 signals (no duplicates within 3 candles)
@@ -647,6 +723,249 @@ async def get_signal_performance(
         return {"status": "error", "message": str(e)}
 
 
+@app.get("/api/v1/trade/account")
+async def get_account():
+    """Get Binance spot account balances"""
+    try:
+        import hmac, hashlib, time
+        import httpx
+        key    = settings.BINANCE_API_KEY
+        secret = settings.BINANCE_SECRET_KEY
+        if not key or not secret:
+            return {"status": "error", "message": "Binance API key not configured"}
+
+        ts  = int(time.time() * 1000)
+        msg = f"timestamp={ts}&omitZeroBalances=true"
+        sig = hmac.new(secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
+
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(
+                f"https://api.binance.com/api/v3/account?{msg}&signature={sig}",
+                headers={"X-MBX-APIKEY": key},
+            )
+        d = r.json()
+        if "balances" not in d:
+            return {"status": "error", "message": d.get("msg", "API error"), "code": d.get("code")}
+
+        balances = [
+            {
+                "asset":  b["asset"],
+                "free":   float(b["free"]),
+                "locked": float(b["locked"]),
+                "total":  float(b["free"]) + float(b["locked"]),
+            }
+            for b in d["balances"]
+            if float(b["free"]) + float(b["locked"]) > 0
+        ]
+        return {
+            "status": "success",
+            "data": {
+                "balances":      balances,
+                "can_trade":     d.get("canTrade", False),
+                "maker_fee":     d.get("commissionRates", {}).get("maker", "0.001"),
+                "taker_fee":     d.get("commissionRates", {}).get("taker", "0.001"),
+                "update_time":   d.get("updateTime"),
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+@app.post("/api/v1/trade/order")
+async def place_order(request: Request):
+    """
+    Place a spot market order on Binance.
+    Body: { symbol, side ('BUY'|'SELL'), usdt_amount, order_type ('MARKET') }
+    """
+    try:
+        import hmac, hashlib, time, math
+        import httpx
+        body = await request.json()
+
+        key    = settings.BINANCE_API_KEY
+        secret = settings.BINANCE_SECRET_KEY
+        if not key or not secret:
+            return {"status": "error", "message": "Binance API key not configured"}
+
+        symbol      = body.get("symbol", "BTCUSDT").replace("/", "")
+        side        = body.get("side", "BUY").upper()           # BUY or SELL
+        usdt_amount = float(body.get("usdt_amount", 0))
+        order_type  = body.get("order_type", "MARKET")
+
+        if usdt_amount <= 0:
+            return {"status": "error", "message": "usdt_amount must be > 0"}
+
+        # Get current price for quantity calculation
+        pr = (await httpx.AsyncClient(timeout=5).get(
+            f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}"
+        )).json()
+        price = float(pr.get("price", 0))
+        if price == 0:
+            return {"status": "error", "message": f"Could not fetch price for {symbol}"}
+
+        # Calculate quantity (round to 5 decimal places)
+        qty = round(usdt_amount / price, 5)
+
+        ts  = int(time.time() * 1000)
+        params = f"symbol={symbol}&side={side}&type={order_type}&quoteOrderQty={usdt_amount}&timestamp={ts}"
+        sig    = hmac.new(secret.encode(), params.encode(), hashlib.sha256).hexdigest()
+
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.post(
+                f"https://api.binance.com/api/v3/order?{params}&signature={sig}",
+                headers={"X-MBX-APIKEY": key},
+            )
+        d = r.json()
+
+        if "orderId" not in d:
+            return {"status": "error", "message": d.get("msg", "Order failed"), "code": d.get("code")}
+
+        executed_qty  = float(d.get("executedQty", 0))
+        cummulative_q = float(d.get("cummulativeQuoteQty", 0))
+        avg_price     = cummulative_q / executed_qty if executed_qty > 0 else price
+
+        return {
+            "status": "success",
+            "data": {
+                "order_id":      d["orderId"],
+                "symbol":        d["symbol"],
+                "side":          d["side"],
+                "status":        d["status"],
+                "qty":           executed_qty,
+                "usdt_spent":    cummulative_q,
+                "avg_price":     round(avg_price, 4),
+                "timestamp":     d.get("transactTime"),
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+@app.get("/api/v1/trade/orders")
+async def get_open_orders(symbol: str = ""):
+    """Get open orders"""
+    try:
+        import hmac, hashlib, time
+        import httpx
+        key    = settings.BINANCE_API_KEY
+        secret = settings.BINANCE_SECRET_KEY
+        if not key or not secret:
+            return {"status": "error", "message": "Binance API key not configured"}
+
+        ts  = int(time.time() * 1000)
+        sym_param = f"symbol={symbol.replace('/','')}&" if symbol else ""
+        msg = f"{sym_param}timestamp={ts}"
+        sig = hmac.new(secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
+
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(
+                f"https://api.binance.com/api/v3/openOrders?{msg}&signature={sig}",
+                headers={"X-MBX-APIKEY": key},
+            )
+        orders = r.json()
+        if isinstance(orders, dict) and "msg" in orders:
+            return {"status": "error", "message": orders["msg"]}
+
+        return {
+            "status": "success",
+            "data": [
+                {
+                    "order_id":  o["orderId"],
+                    "symbol":    o["symbol"],
+                    "side":      o["side"],
+                    "type":      o["type"],
+                    "price":     float(o["price"]),
+                    "qty":       float(o["origQty"]),
+                    "filled":    float(o["executedQty"]),
+                    "status":    o["status"],
+                    "time":      o["time"],
+                }
+                for o in orders
+            ],
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+@app.get("/api/v1/trade/history")
+async def get_trade_history(symbol: str = "BTCUSDT", limit: int = 50):
+    """Get recent trade history with PnL tracking"""
+    try:
+        import hmac, hashlib, time
+        import httpx
+        key    = settings.BINANCE_API_KEY
+        secret = settings.BINANCE_SECRET_KEY
+        if not key or not secret:
+            return {"status": "error", "message": "Binance API key not configured"}
+
+        sym = symbol.replace("/", "")
+        ts  = int(time.time() * 1000)
+        msg = f"symbol={sym}&limit={limit}&timestamp={ts}"
+        sig = hmac.new(secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
+
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(
+                f"https://api.binance.com/api/v3/myTrades?{msg}&signature={sig}",
+                headers={"X-MBX-APIKEY": key},
+            )
+        trades = r.json()
+        if isinstance(trades, dict) and "msg" in trades:
+            return {"status": "error", "message": trades["msg"]}
+
+        # Calculate simple PnL: buy then sell pairs
+        buys, total_pnl = [], 0.0
+        result = []
+        for t in sorted(trades, key=lambda x: x["time"]):
+            qty   = float(t["qty"])
+            price = float(t["price"])
+            fee   = float(t["commission"])
+            if t["isBuyer"]:
+                buys.append({"qty": qty, "price": price, "fee": fee})
+                result.append({
+                    "id":         t["id"],
+                    "symbol":     t["symbol"],
+                    "side":       "BUY",
+                    "price":      price,
+                    "qty":        qty,
+                    "usdt":       round(qty * price, 2),
+                    "fee":        round(fee, 6),
+                    "fee_asset":  t["commissionAsset"],
+                    "time":       t["time"],
+                    "pnl":        None,
+                })
+            else:
+                # Match with oldest buy
+                pnl = 0.0
+                if buys:
+                    buy = buys.pop(0)
+                    pnl = round((price - buy["price"]) * qty - fee - buy["fee"], 4)
+                    total_pnl += pnl
+                result.append({
+                    "id":        t["id"],
+                    "symbol":    t["symbol"],
+                    "side":      "SELL",
+                    "price":     price,
+                    "qty":       qty,
+                    "usdt":      round(qty * price, 2),
+                    "fee":       round(fee, 6),
+                    "fee_asset": t["commissionAsset"],
+                    "time":      t["time"],
+                    "pnl":       pnl,
+                })
+
+        return {
+            "status": "success",
+            "data": {
+                "trades":    list(reversed(result)),   # newest first
+                "total_pnl": round(total_pnl, 4),
+                "total_trades": len(result),
+                "symbol":    sym,
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
 @app.get("/health")
 async def health_check():
     """Health check endpoint"""
@@ -675,6 +994,71 @@ async def health_check():
             "timestamp": datetime.now().isoformat(),
             "error": str(e),
         }
+
+
+# ── Quantitative Analysis Endpoints ──────────────────────────────────────────
+
+@app.post("/api/v1/analysis/confluence")
+async def get_confluence(request: Request):
+    """
+    Full confluence analysis: AMD + OFI + Microstructure + StatArb → 0-100 score.
+    Body: { "symbol": "BTC/USDT", "timeframe": "1h" }
+    """
+    try:
+        from app.trading.confluence_engine import analyze_confluence, confluence_to_dict
+        body      = await request.json()
+        symbol    = body.get("symbol", "BTC/USDT")
+        timeframe = body.get("timeframe", "1h")
+        result    = await analyze_confluence(symbol, timeframe, amd_detector, binance_ws)
+        return {"status": "success", "data": confluence_to_dict(result)}
+    except Exception as e:
+        logger.error(f"Confluence error: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@app.post("/api/v1/analysis/microstructure")
+async def get_microstructure(request: Request):
+    """
+    Real-time microstructure: OFI (multi-level + integrated), VAMP, micro-price,
+    Avellaneda-Stoikov optimal quotes.
+    Body: { "symbol": "BTC/USDT", "depth": 10 }
+    """
+    try:
+        from app.trading.market_microstructure import analyze_microstructure_live
+        body   = await request.json()
+        symbol = body.get("symbol", "BTC/USDT")
+        depth  = int(body.get("depth", 10))
+        data   = await analyze_microstructure_live(symbol, binance_ws, depth)
+        return {"status": "success", "data": data}
+    except Exception as e:
+        logger.error(f"Microstructure error: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@app.post("/api/v1/analysis/statarb")
+async def get_statarb(request: Request):
+    """
+    Statistical arbitrage: Engle-Granger cointegration + Kalman hedge ratio + Z-score signal.
+    Body: { "symbol_a": "BTCUSDT", "symbol_b": "ETHUSDT", "interval": "1h" }
+    or   { "scan": true, "interval": "1h" }  — scans all default pairs
+    """
+    try:
+        from app.trading.statistical_arbitrage import analyze_stat_arb_live, scan_pairs_live
+        body = await request.json()
+        if body.get("scan"):
+            data = await scan_pairs_live(binance_ws, interval=body.get("interval", "1h"))
+        else:
+            data = await analyze_stat_arb_live(
+                body.get("symbol_a", "BTCUSDT"),
+                body.get("symbol_b", "ETHUSDT"),
+                binance_ws,
+                interval=body.get("interval", "1h"),
+                limit=int(body.get("limit", 200)),
+            )
+        return {"status": "success", "data": data}
+    except Exception as e:
+        logger.error(f"StatArb error: {e}")
+        return {"status": "error", "message": str(e)}
 
 
 if __name__ == "__main__":

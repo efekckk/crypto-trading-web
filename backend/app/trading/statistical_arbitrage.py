@@ -1,23 +1,39 @@
 """
 Statistical Arbitrage Module
 Advanced cointegration analysis, Kalman filtering, and pairs trading strategies
+
+Real-data wrapper:
+  analyze_stat_arb_live(symbol_a, symbol_b, binance_ws, interval, limit)
+  → fetches real klines, runs Engle-Granger + Kalman, returns full JSON
 """
 
-import pandas as pd
-import numpy as np
-from typing import Dict, List, Optional, Tuple, Any, Union
-from datetime import datetime, timedelta
-from dataclasses import dataclass
 import asyncio
+import warnings
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import numpy as np
+import pandas as pd
 from scipy import stats
 from scipy.optimize import minimize
-import warnings
 
 warnings.filterwarnings("ignore")
 
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+# Cached Kalman filters per pair so they accumulate state across calls
+_kalman_cache: Dict[str, "KalmanPairsFilter"] = {}
+_pairs_trader_instance: Optional["DynamicPairsTrader"] = None
+
+
+def _get_pairs_trader() -> "DynamicPairsTrader":
+    global _pairs_trader_instance
+    if _pairs_trader_instance is None:
+        _pairs_trader_instance = DynamicPairsTrader()
+    return _pairs_trader_instance
 
 
 @dataclass
@@ -711,3 +727,178 @@ def find_cointegrated_pairs(
     # Sort by statistical significance
     results.sort(key=lambda x: x.p_value)
     return results
+
+
+# ─── Real-data async entry point ──────────────────────────────────────────────
+
+# Well-known correlated crypto pairs to scan
+DEFAULT_PAIRS = [
+    ("BTCUSDT", "ETHUSDT"),
+    ("ETHUSDT", "BNBUSDT"),
+    ("BTCUSDT", "SOLUSDT"),
+    ("ETHUSDT", "SOLUSDT"),
+    ("BTCUSDT", "AVAXUSDT"),
+    ("ETHUSDT", "LINKUSDT"),
+    ("BTCUSDT", "DOTUSDT"),
+    ("SOLUSDT", "AVAXUSDT"),
+    ("BNBUSDT", "SOLUSDT"),
+    ("BTCUSDT", "LTCUSDT"),
+]
+
+
+async def analyze_stat_arb_live(
+    symbol_a: str,
+    symbol_b: str,
+    binance_ws,
+    interval: str = "1h",
+    limit: int = 200,
+) -> Dict[str, Any]:
+    """
+    Fetch real klines for two symbols, run Engle-Granger cointegration +
+    Kalman hedge-ratio estimation + live signal generation.
+
+    Returns serialisable dict suitable for /api/v1/analysis/statarb endpoint.
+    """
+    sym_a = symbol_a.replace("/", "").upper()
+    sym_b = symbol_b.replace("/", "").upper()
+    pair_key = f"{sym_a}_{sym_b}"
+
+    try:
+        bars_a, bars_b = await asyncio.gather(
+            binance_ws.fetch_historical_klines(sym_a, interval, limit),
+            binance_ws.fetch_historical_klines(sym_b, interval, limit),
+        )
+    except Exception as exc:
+        return {"error": str(exc), "pair": pair_key}
+
+    if not bars_a or not bars_b:
+        return {"error": "no_kline_data", "pair": pair_key}
+
+    # Build close price series
+    def _to_series(bars, name):
+        closes = [float(b["close"]) for b in bars]
+        times  = [b["timestamp"] for b in bars]
+        return pd.Series(closes, index=pd.to_datetime(times), name=name)
+
+    sa = _to_series(bars_a, sym_a)
+    sb = _to_series(bars_b, sym_b)
+
+    # Align on common timestamps
+    common = sa.index.intersection(sb.index)
+    if len(common) < 30:
+        return {"error": "insufficient_overlap", "pair": pair_key}
+    sa = sa[common]; sb = sb[common]
+
+    # ── Cointegration ──────────────────────────────────────────────────────
+    engine = StatisticalArbitrageEngine()
+    try:
+        coint = engine.engle_granger_cointegration(sa, sb)
+    except Exception as exc:
+        return {"error": f"cointegration_failed: {exc}", "pair": pair_key}
+
+    # ── Kalman hedge ratio (running update on last N prices) ───────────────
+    if pair_key not in _kalman_cache:
+        _kalman_cache[pair_key] = KalmanPairsFilter()
+    kf = _kalman_cache[pair_key]
+
+    # Warm up Kalman on historical prices
+    for pa, pb in zip(sa.values[-50:], sb.values[-50:]):   # type: ignore[union-attr]
+        ks = kf.update(float(pa), float(pb))
+
+    current_hedge = ks.hedge_ratio
+    current_spread = float(sa.iloc[-1]) - current_hedge * float(sb.iloc[-1])
+
+    # Z-score over last 60 bars
+    spreads = np.array(sa.values[-60:], dtype=float) - current_hedge * np.array(sb.values[-60:], dtype=float)  # type: ignore[union-attr]
+    z_mean  = float(np.mean(spreads))
+    z_std   = float(np.std(spreads)) or 1e-9
+    z_score = (current_spread - z_mean) / z_std
+
+    # ── Signal ────────────────────────────────────────────────────────────
+    pt = _get_pairs_trader()
+    signal = pt.analyze_pair(sym_a, sym_b, float(sa.iloc[-1]), float(sb.iloc[-1]), datetime.now())
+
+    signal_type = signal.signal_type if signal else "HOLD"
+    confidence  = signal.confidence  if signal else 0.0
+
+    # Cast all numpy types to Python native for JSON serialisation
+    is_coint   = bool(coint.is_cointegrated)
+    hedge_ols  = float(coint.hedge_ratio)
+    p_val      = float(coint.p_value)
+    adf_stat   = float(coint.adf_statistic)
+    half_life  = float(coint.half_life)
+    hurst      = float(coint.hurst_exponent)
+    k_hedge    = float(current_hedge)
+    k_var      = float(ks.hedge_ratio_variance)
+    k_mean     = float(ks.spread_mean)
+    sp_cur     = float(current_spread)
+    is_trade   = bool(abs(z_score) >= 2.0 and is_coint)
+
+    return {
+        "pair":          pair_key,
+        "symbol_a":      sym_a,
+        "symbol_b":      sym_b,
+        "timestamp":     datetime.now().isoformat(),
+        "cointegration": {
+            "is_cointegrated": is_coint,
+            "hedge_ratio":     round(hedge_ols, 6),
+            "p_value":         round(p_val, 4),
+            "adf_statistic":   round(adf_stat, 4),
+            "half_life_bars":  round(half_life, 2),
+            "hurst_exponent":  round(hurst, 4),
+            "strength":        "Strong" if p_val < 0.01 else
+                               "Moderate" if p_val < 0.05 else "Weak",
+        },
+        "kalman": {
+            "hedge_ratio":     round(k_hedge, 6),
+            "hedge_ratio_var": round(k_var, 8),
+            "spread_mean":     round(k_mean, 6),
+        },
+        "spread": {
+            "current": round(sp_cur, 6),
+            "mean":    round(z_mean, 6),
+            "std":     round(z_std, 6),
+            "z_score": round(float(z_score), 4),
+        },
+        "signal": {
+            "type":       str(signal_type),
+            "confidence": round(float(confidence), 3),
+            "tradeable":  is_trade,
+        },
+        "prices": {
+            sym_a: round(float(sa.iloc[-1]), 6),
+            sym_b: round(float(sb.iloc[-1]), 6),
+        },
+    }
+
+
+async def scan_pairs_live(
+    binance_ws,
+    pairs: Optional[List[Tuple[str, str]]] = None,
+    interval: str = "1h",
+    limit: int = 200,
+) -> Dict[str, Any]:
+    """Scan all default pairs and return cointegrated ones with signals."""
+    pairs = pairs or DEFAULT_PAIRS
+    tasks = [
+        analyze_stat_arb_live(a, b, binance_ws, interval, limit)
+        for a, b in pairs
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    out = []
+    cointegrated = []
+    for r in results:
+        if isinstance(r, Exception):
+            continue
+        out.append(r)
+        if r.get("cointegration", {}).get("is_cointegrated"):
+            cointegrated.append(r)
+
+    return {
+        "timestamp":        datetime.now().isoformat(),
+        "pairs_scanned":    len(pairs),
+        "cointegrated":     len(cointegrated),
+        "tradeable_signals": sum(1 for r in cointegrated if r.get("signal", {}).get("tradeable")),
+        "results":          out,
+    }
