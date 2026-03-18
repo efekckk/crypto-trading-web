@@ -23,7 +23,7 @@ from app.api.routes import router
 from app.websocket.manager import WebSocketManager
 from app.services.market_data import MarketDataService
 from app.services.binance_ws import binance_ws, BinanceWebSocketService
-from app.trading.amd_detector import AMDDetector, set_binance_ws as amd_set_binance_ws
+from app.trading.amd_detector import AMDDetector
 from app.services.exchange_manager import ExchangeManager
 
 # Logging setup
@@ -186,9 +186,8 @@ async def startup_event():
         except Exception as e:
             logger.warning(f"Market data polling skipped: {e}")
 
-        # Initialize AMD detector with real Binance data source
+        # Initialize AMD detector (now uses binance_ws directly via module import)
         amd_detector.initialize()
-        amd_set_binance_ws(binance_ws)
 
         logger.info("All services started successfully")
 
