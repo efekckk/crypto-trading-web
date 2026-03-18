@@ -717,8 +717,27 @@ async def get_signal_performance(
         for col in ["open", "high", "low", "close", "volume"]:
             df[col] = df[col].astype(float)
 
+        # ── HTF (Daily) bias — FIX #3 ────────────────────────────
+        # Fetch daily klines for HTF trend direction
+        htf_bias = None  # 'long' | 'short' | None
+        try:
+            daily_klines = await binance_ws.fetch_historical_klines(symbol, "1d", 50)
+            if daily_klines and len(daily_klines) >= 20:
+                d_closes = np.array([float(k["close"]) for k in daily_klines])
+                # EMA20 vs EMA50 on daily
+                def _ema(arr, p):
+                    a = 2.0 / (p + 1); r = np.empty_like(arr); r[0] = arr[0]
+                    for ii in range(1, len(arr)): r[ii] = a * arr[ii] + (1 - a) * r[ii - 1]
+                    return r
+                d_ema20 = _ema(d_closes, 20)
+                d_ema50 = _ema(d_closes, min(50, len(d_closes)))
+                htf_bias = "long" if d_ema20[-1] > d_ema50[-1] else "short"
+        except Exception:
+            pass
+
         signals = []
         window = 40
+        last_manip_idx = -999  # track manipulation sweep candle index — FIX #2
 
         for i in range(window, len(df) - 5):
             seg    = df.iloc[i - window: i + 1]
@@ -742,9 +761,9 @@ async def get_signal_performance(
             confluence_score = 0
             sig_type         = None
             entry            = cp
+            is_post_manip    = False  # FIX #2: track if signal comes after manipulation
 
             # ── AMD Pattern: Accumulation → Manipulation Sweep → Entry ────────
-            # Step 1: Find accumulation range in this window
             best_accum = None
             for acc_start in range(0, len(seg) - 8):
                 acc_seg   = seg.iloc[acc_start:]
@@ -761,36 +780,41 @@ async def get_signal_performance(
                         if best_accum is None or len(acc_seg) > best_accum["count"]:
                             best_accum = {"high": acc_high, "low": acc_low, "count": len(acc_seg)}
 
-            # Step 2: Manipulation sweep
+            # Manipulation sweep detection
             if best_accum:
                 a_high = best_accum["high"]
                 a_low  = best_accum["low"]
                 prev_l = float(prev["low"])
                 prev_h = float(prev["high"])
 
-                # Bearish sweep (stop hunt below accum) → LONG
-                if prev_l < a_low - atr * 0.1 and float(last["close"]) > a_low:
+                if prev_l < a_low - atr * 0.1 and cp > a_low:
                     sig_type = "long"
-                    entry    = float(last["close"])
-                    sources.append(f"AMD: Manipulation sweep ↓${prev_l:.0f} (accum low ${a_low:.0f})")
+                    entry    = cp
+                    sources.append(f"AMD: Sweep ↓${prev_l:.0f} below accum ${a_low:.0f}")
                     confluence_score += 40
+                    last_manip_idx = i
+                    is_post_manip = True
 
-                # Bullish sweep (stop hunt above accum) → SHORT
-                elif prev_h > a_high + atr * 0.1 and float(last["close"]) < a_high:
+                elif prev_h > a_high + atr * 0.1 and cp < a_high:
                     sig_type = "short"
-                    entry    = float(last["close"])
-                    sources.append(f"AMD: Manipulation sweep ↑${prev_h:.0f} (accum high ${a_high:.0f})")
+                    entry    = cp
+                    sources.append(f"AMD: Sweep ↑${prev_h:.0f} above accum ${a_high:.0f}")
                     confluence_score += 40
+                    last_manip_idx = i
+                    is_post_manip = True
 
                 if sig_type:
-                    sources.append(f"Accumulation: {best_accum['count']} candles range=${a_high-a_low:.0f}")
+                    sources.append(f"Accum: {best_accum['count']}c range=${a_high-a_low:.0f}")
                     confluence_score += 20
 
-            # ── Fallback: Order Block pattern ─────────────────────────────────
+            # ── FIX #2 & #4: OB scoring based on context ──────────
+            # Post-manipulation OB: +30 conf (strong)
+            # Independent OB (no recent manip): +20 conf (weaker, needs more filters)
             if not sig_type:
                 last_body   = abs(float(last["close"]) - float(last["open"]))
                 last_range  = float(last["high"]) - float(last["low"])
                 body_ratio  = last_body / last_range if last_range > 0 else 0
+                near_manip  = (i - last_manip_idx) <= 8  # within 8 candles of sweep
 
                 if (float(last["close"]) > float(last["open"])
                         and body_ratio > 0.55
@@ -798,8 +822,13 @@ async def get_signal_performance(
                                 for k in range(1, min(3, len(df)-i-1)))):
                     sig_type = "long"
                     entry    = (float(last["high"]) + float(last["low"])) / 2
-                    sources.append(f"OB: Bullish order block (body ratio {body_ratio:.0%})")
-                    confluence_score += 25
+                    if near_manip:
+                        sources.append(f"Post-manip OB: Bullish ({body_ratio:.0%})")
+                        confluence_score += 35
+                        is_post_manip = True
+                    else:
+                        sources.append(f"OB: Bullish ({body_ratio:.0%})")
+                        confluence_score += 25
 
                 elif (float(last["close"]) < float(last["open"])
                         and body_ratio > 0.55
@@ -807,54 +836,74 @@ async def get_signal_performance(
                                 for k in range(1, min(3, len(df)-i-1)))):
                     sig_type = "short"
                     entry    = (float(last["high"]) + float(last["low"])) / 2
-                    sources.append(f"OB: Bearish order block (body ratio {body_ratio:.0%})")
-                    confluence_score += 25
+                    if near_manip:
+                        sources.append(f"Post-manip OB: Bearish ({body_ratio:.0%})")
+                        confluence_score += 35
+                        is_post_manip = True
+                    else:
+                        sources.append(f"OB: Bearish ({body_ratio:.0%})")
+                        confluence_score += 25
 
             if sig_type is None:
                 continue
+
+            # ── FIX #3: HTF bias filter ───────────────────────────
+            # Skip signals against daily trend (major filter)
+            if htf_bias and htf_bias != sig_type:
+                # Against HTF: reduce conf heavily, only allow AMD sweeps
+                if not is_post_manip or confluence_score < 60:
+                    continue
+                confluence_score -= 15
+                sources.append(f"HTF Warning: signal against daily {htf_bias} bias")
+
+            if htf_bias and htf_bias == sig_type:
+                confluence_score += 15
+                sources.append(f"HTF Aligned: daily {htf_bias} bias confirms")
 
             # Volume confirmation
             last_vol = float(last["volume"])
             seg_avg_vol = float(seg["volume"].mean())
             vol_ratio = last_vol / seg_avg_vol if seg_avg_vol > 0 else 1.0
             if vol_ratio > coin_params["min_volume_ratio"]:
-                sources.append(f"Volume: elevated ({vol_ratio:.1f}x avg)")
+                sources.append(f"Volume: {vol_ratio:.1f}x avg")
                 confluence_score += 15
 
-            # Session bonus (UTC hour check)
+            # Session
             hour = pd.Timestamp(last["timestamp"]).hour
-            in_session = 7 <= hour <= 11 or 13 <= hour <= 17  # London/NY
+            in_session = 7 <= hour <= 11 or 13 <= hour <= 17
             if in_session:
-                sources.append("Session: London/NY active")
+                sources.append("Session: London/NY")
                 confluence_score += 10
 
-            # ═══════════════════════════════════════════════════════════
-            # ADAPTIVE FILTERS (coin-specific, auto-tuned every 3 days)
-            # ═══════════════════════════════════════════════════════════
-
-            # Filter 1: Direction-specific min confluence
+            # ── ADAPTIVE FILTERS ──────────────────────────────────
             effective_min = (coin_params["long_min_conf"] if sig_type == "long"
                              else coin_params["short_min_conf"])
             if confluence_score < max(coin_params["min_confluence"], effective_min):
                 continue
 
-            # Filter 2: Must have at least one of: session, volume, AMD sweep
             has_session = in_session
             has_volume  = vol_ratio > coin_params["min_volume_ratio"]
             has_amd     = confluence_score >= 60
             if not (has_session or has_volume or has_amd):
                 continue
 
-            # TP/SL calculation — coin-specific SL multiplier
+            # ── TP/SL — FIX #1: minimum R:R = 1:2 ────────────────
             sl_mult = coin_params["sl_atr_mult"]
             if sig_type == "long":
-                sl      = entry - atr * sl_mult
-                tp1     = entry + abs(entry - sl) * 1.5
-                tp2     = entry + abs(entry - sl) * 3.0
+                sl  = entry - atr * sl_mult
+                tp1 = entry + abs(entry - sl) * 2.0   # R:R 1:2 minimum (was 1.5)
+                tp2 = entry + abs(entry - sl) * 3.5   # deeper liquidity target
             else:
-                sl      = entry + atr * sl_mult
-                tp1     = entry - abs(sl - entry) * 1.5
-                tp2     = entry - abs(sl - entry) * 3.0
+                sl  = entry + atr * sl_mult
+                tp1 = entry - abs(sl - entry) * 2.0
+                tp2 = entry - abs(sl - entry) * 3.5
+
+            # FIX #1: Hard R:R gate — never below 1:2
+            risk = abs(entry - sl)
+            reward = abs(tp1 - entry)
+            rr = reward / risk if risk > 0 else 0
+            if rr < 2.0:
+                continue
 
             sl_pct  = abs(entry - sl)   / entry * 100
             tp1_pct = abs(tp1  - entry) / entry * 100
