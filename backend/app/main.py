@@ -761,26 +761,46 @@ async def get_signal_performance(
                 continue
 
             # Volume confirmation
-            avg_vol = float(np.mean(closes[-10:]))  # proxy
             last_vol = float(last["volume"])
             seg_avg_vol = float(seg["volume"].mean())
-            if last_vol > seg_avg_vol * 1.3:
-                sources.append(f"Volume: elevated ({last_vol/seg_avg_vol:.1f}x avg)")
+            vol_ratio = last_vol / seg_avg_vol if seg_avg_vol > 0 else 1.0
+            if vol_ratio > 1.3:
+                sources.append(f"Volume: elevated ({vol_ratio:.1f}x avg)")
                 confluence_score += 15
 
-            # Session bonus (rough UTC hour check)
+            # Session bonus (UTC hour check)
             hour = pd.Timestamp(last["timestamp"]).hour
-            if 7 <= hour <= 11 or 13 <= hour <= 17:  # London/NY overlap
+            in_session = 7 <= hour <= 11 or 13 <= hour <= 17  # London/NY
+            if in_session:
                 sources.append("Session: London/NY active")
                 confluence_score += 10
 
-            # TP/SL calculation
+            # ═══════════════════════════════════════════════════════════
+            # WIN RATE FILTERS (based on backtest analysis):
+            #   conf <35  → 36% WR (garbage)
+            #   no session + no volume → 45% WR
+            #   session OR volume → 79-83% WR
+            # ═══════════════════════════════════════════════════════════
+
+            # Filter 1: Minimum confluence score
+            if confluence_score < 35:
+                continue
+
+            # Filter 2: Must have at least one of: session, volume, AMD sweep
+            has_session = in_session
+            has_volume  = vol_ratio > 1.3
+            has_amd     = confluence_score >= 60  # AMD sweep gives 40+20=60
+            if not (has_session or has_volume or has_amd):
+                continue
+
+            # TP/SL calculation — wider SL to avoid stop hunts
+            sl_mult = 1.3  # ATR multiplier for SL (was 1.0, losses avg 9 candles = too close)
             if sig_type == "long":
-                sl      = entry - atr * 1.0
+                sl      = entry - atr * sl_mult
                 tp1     = entry + abs(entry - sl) * 1.5
                 tp2     = entry + abs(entry - sl) * 3.0
             else:
-                sl      = entry + atr * 1.0
+                sl      = entry + atr * sl_mult
                 tp1     = entry - abs(sl - entry) * 1.5
                 tp2     = entry - abs(sl - entry) * 3.0
 
