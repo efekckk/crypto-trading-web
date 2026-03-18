@@ -652,6 +652,7 @@ async def get_signal_performance(
     symbol: str = "BTCUSDT",
     interval: str = "1h",
     limit: int = 720,
+    leverage: int = 1,
 ):
     """
     Backtest AMD order-block signals on real Binance kline data.
@@ -669,9 +670,11 @@ async def get_signal_performance(
         last_cached = get_last_cached_timestamp(symbol, interval)
         cached_signals = get_cached_signals(symbol, interval) if last_cached else []
 
-        # If we have recent cache (< 1 hour old), return it directly
+        # If we have recent cache (< 1 hour old) AND same leverage, return it
         now = datetime.utcnow()
-        if last_cached and (now - last_cached).total_seconds() < 3600 and len(cached_signals) > 0:
+        # Skip cache if leverage != 1 (leveraged backtests always recompute)
+        use_cache = leverage == 1
+        if use_cache and last_cached and (now - last_cached).total_seconds() < 3600 and len(cached_signals) > 0:
             # Update outcomes of "open" signals with fresh klines (quick)
             open_sigs = [s for s in cached_signals if s["outcome"] == "open"]
             if open_sigs:
@@ -710,6 +713,7 @@ async def get_signal_performance(
             "require_session":  coin_params_raw["require_session"] if coin_params_raw else False,
             "short_min_conf":   coin_params_raw["short_min_conf"] if coin_params_raw else 35,
             "long_min_conf":    coin_params_raw["long_min_conf"] if coin_params_raw else 35,
+            "leverage":         min(max(leverage, 1), 3),  # 1x-3x from query param
         }
 
         df = pd.DataFrame(klines)
@@ -905,9 +909,11 @@ async def get_signal_performance(
             if rr < 2.0:
                 continue
 
-            sl_pct  = abs(entry - sl)   / entry * 100
-            tp1_pct = abs(tp1  - entry) / entry * 100
-            tp2_pct = abs(tp2  - entry) / entry * 100
+            # Apply leverage to PnL (default 1x = spot equivalent)
+            leverage = coin_params.get("leverage", 1)
+            sl_pct  = abs(entry - sl)   / entry * 100 * leverage
+            tp1_pct = abs(tp1  - entry) / entry * 100 * leverage
+            tp2_pct = abs(tp2  - entry) / entry * 100 * leverage
 
             # Outcome: scan next candles to see what was hit first
             outcome     = "open"
@@ -965,6 +971,7 @@ async def get_signal_performance(
                 "rr":               round(tp1_pct / sl_pct, 2) if sl_pct > 0 else 0,
                 "confluence_score": min(confluence_score, 100),
                 "sources":          sources,
+                "leverage":         leverage,
             })
 
         # Remove duplicate signals within 3 candles (but keep all)

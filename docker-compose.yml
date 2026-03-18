@@ -40,8 +40,8 @@ services:
     environment:
       - DATABASE_URL=postgresql://postgres:password@postgres:5432/crypto_trading_db
       - REDIS_URL=redis://redis:6379/0
-      - BINANCE_API_KEY=LwiLoXPOeMtWH6mGGWHZ2GIvEtQNDqpA3kFHqQQbBZnLP01ebPNYvt137rOiObH4
-      - BINANCE_SECRET_KEY=FIAjQmrotxOMoFN9t3tYMgmFlJRmtGmc78xXm4syox7wd42Iifq8ffLJ8KV8j3c5
+      - BINANCE_API_KEY=${BINANCE_API_KEY}
+      - BINANCE_SECRET_KEY=${BINANCE_SECRET_KEY}
       - BINANCE_TESTNET=false
     ports:
       - "8000:8000"
