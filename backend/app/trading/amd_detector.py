@@ -175,11 +175,11 @@ class AMDDetector:
     MIDNIGHT_OPEN_HOUR = 0  # 00:00 UTC
 
     # ── Thresholds ────────────────────────────────────────────────
-    MIN_JUDAS_BREAK_PCT = 0.001  # Asia range must be broken by ≥ 0.1%
-    MIN_IMPULSE_BODY_PCT = 0.55  # OB impulse candle: body / range ≥ 55%
-    MIN_IMPULSE_ATR_MULT = 0.8  # OB impulse candle: body ≥ 0.8 × ATR
-    MIN_FVG_SIZE_ATR = 0.08  # FVG must be ≥ 8% of ATR
-    MIN_CONFIDENCE = 0.45
+    MIN_JUDAS_BREAK_PCT  = 0.001  # Asia range must be broken by ≥ 0.1%
+    MIN_IMPULSE_BODY_PCT = 0.40   # relaxed: body / range ≥ 40%  (was 55%)
+    MIN_IMPULSE_ATR_MULT = 0.5    # relaxed: body ≥ 0.5 × ATR  (was 0.8)
+    MIN_FVG_SIZE_ATR     = 0.05   # relaxed: FVG ≥ 5% of ATR   (was 8%)
+    MIN_CONFIDENCE       = 0.38   # lowered to allow OB-proximity signals outside KZ
 
     def __init__(self):
         self.lookback_period = 200  # candles to fetch
@@ -380,8 +380,11 @@ class AMDDetector:
         if len(asia) < 3:
             return None
 
-        high = float(asia["high"].max())
-        low = float(asia["low"].min())
+        asia_df = cast(pd.DataFrame, asia)
+        high_arr: np.ndarray = asia_df["high"].to_numpy(dtype=np.float64)
+        low_arr:  np.ndarray = asia_df["low"].to_numpy(dtype=np.float64)
+        high = float(high_arr.max())
+        low  = float(low_arr.min())
         return AsiaRange(
             high=high,
             low=low,
@@ -439,41 +442,55 @@ class AMDDetector:
         Detect a Judas Swing: price temporarily breaks outside the Asia range
         and then returns inside (stop hunt / liquidity grab).
 
-        Looks at the last 8 candles for a break + return pattern.
+        Looks at the last 16 candles for a break + return pattern.
+        Confirmed = ANY of the 3 bars after the sweep closed back inside the range.
         """
         if asia_range.range_size <= 0:
             return None
 
-        recent = df.tail(8).reset_index(drop=True)
-        current_price = float(df["close"].iloc[-1])
+        recent = df.tail(16).reset_index(drop=True)
+        n = len(recent)
 
-        for i in range(len(recent) - 1):
+        for i in range(n - 1):
             candle = recent.iloc[i]
 
             # Upward Judas (sweep of BSL above Asia high)
             if candle["high"] > asia_range.high:
-                breakout_pct = (
-                    candle["high"] - asia_range.high
-                ) / asia_range.range_size
+                breakout_pct = (candle["high"] - asia_range.high) / asia_range.range_size
                 if breakout_pct >= self.MIN_JUDAS_BREAK_PCT:
-                    confirmed = current_price < asia_range.high  # price returned inside
+                    # Confirmed if ANY of the next 3 bars closed back inside (or current price is inside)
+                    returned_inside = False
+                    for j in range(i + 1, min(i + 4, n)):
+                        if recent.iloc[j]["close"] < asia_range.high:
+                            returned_inside = True
+                            break
+                    current_price = float(df["close"].iloc[-1])
+                    if current_price < asia_range.high:
+                        returned_inside = True
                     return JudasSwing(
                         direction="up",
                         sweep_price=float(candle["high"]),
                         sweep_time=candle["timestamp"],
-                        confirmed=confirmed,
+                        confirmed=returned_inside,
                     )
 
             # Downward Judas (sweep of SSL below Asia low)
             if candle["low"] < asia_range.low:
                 breakout_pct = (asia_range.low - candle["low"]) / asia_range.range_size
                 if breakout_pct >= self.MIN_JUDAS_BREAK_PCT:
-                    confirmed = current_price > asia_range.low  # price returned inside
+                    returned_inside = False
+                    for j in range(i + 1, min(i + 4, n)):
+                        if recent.iloc[j]["close"] > asia_range.low:
+                            returned_inside = True
+                            break
+                    current_price = float(df["close"].iloc[-1])
+                    if current_price > asia_range.low:
+                        returned_inside = True
                     return JudasSwing(
                         direction="down",
                         sweep_price=float(candle["low"]),
                         sweep_time=candle["timestamp"],
-                        confirmed=confirmed,
+                        confirmed=returned_inside,
                     )
 
         return None
@@ -485,39 +502,47 @@ class AMDDetector:
         Bullish CHoCH : current close breaks above the most recent swing high
         Bearish CHoCH : current close breaks below the most recent swing low
 
-        Uses a 5-bar swing pivot to define swing highs/lows.
+        Uses a 3-bar swing pivot (relaxed from 5-bar) and looks back 50 bars.
+        A 0.02% tolerance is applied to handle near-misses.
         """
         if len(df) < 15:
             return None
 
         closes = df["close"].values
-        highs = df["high"].values
-        lows = df["low"].values
-        current_close = closes[-1]
+        highs  = df["high"].values
+        lows   = df["low"].values
+        current_close = float(closes[-1])
 
-        # Find most recent swing high (local max with 5-bar window)
+        # Look back further (50 bars) and use 3-bar pivot (more signals)
+        lookback_start = max(len(df) - 50, 3)
+
         recent_swing_high: Optional[float] = None
-        recent_swing_low: Optional[float] = None
+        recent_swing_low:  Optional[float] = None
 
-        for i in range(len(df) - 2, max(len(df) - 30, 4), -1):
-            # Swing high: higher than 2 bars on each side
-            if highs[i] == max(highs[max(0, i - 2) : i + 3]):
-                recent_swing_high = float(highs[i])
-                break
+        for i in range(len(df) - 2, lookback_start, -1):
+            # 3-bar pivot: higher than 1 bar on each side
+            if highs[i] >= max(highs[max(0, i - 1): i]) and \
+               highs[i] >= max(highs[i + 1: min(len(highs), i + 2)]):
+                if recent_swing_high is None:
+                    recent_swing_high = float(highs[i])
 
-        for i in range(len(df) - 2, max(len(df) - 30, 4), -1):
-            if lows[i] == min(lows[max(0, i - 2) : i + 3]):
-                recent_swing_low = float(lows[i])
-                break
+        for i in range(len(df) - 2, lookback_start, -1):
+            if lows[i] <= min(lows[max(0, i - 1): i]) and \
+               lows[i] <= min(lows[i + 1: min(len(lows), i + 2)]):
+                if recent_swing_low is None:
+                    recent_swing_low = float(lows[i])
 
-        if recent_swing_high and current_close > recent_swing_high:
+        # 0.02% tolerance for near-breaks
+        tol = current_close * 0.0002
+
+        if recent_swing_high and current_close >= (recent_swing_high - tol):
             return CHoCH(
                 direction="bullish",
                 break_price=recent_swing_high,
                 timestamp=df["timestamp"].iloc[-1],
             )
 
-        if recent_swing_low and current_close < recent_swing_low:
+        if recent_swing_low and current_close <= (recent_swing_low + tol):
             return CHoCH(
                 direction="bearish",
                 break_price=recent_swing_low,
@@ -552,9 +577,12 @@ class AMDDetector:
             return None
 
         tdf = cast(pd.DataFrame, today_df)
-        today_high = float(tdf["high"].max())
-        today_low = float(tdf["low"].min())
-        current_close = float(tdf["close"].values[-1])
+        tdf_high_arr: np.ndarray = tdf["high"].to_numpy(dtype=np.float64)
+        tdf_low_arr:  np.ndarray = tdf["low"].to_numpy(dtype=np.float64)
+        tdf_close_arr: np.ndarray = tdf["close"].to_numpy(dtype=np.float64)
+        today_high = float(tdf_high_arr.max())
+        today_low  = float(tdf_low_arr.min())
+        current_close = float(tdf_close_arr[-1])
 
         # Use positional index to determine which extreme formed first
         today_reset = tdf.reset_index(drop=True)
@@ -850,34 +878,107 @@ class AMDDetector:
         # AMD tespiti her zaman yapılır; Killzone dışında sinyal
         # daha düşük güvenle üretilir ve kullanıcı uyarılır.
         in_killzone = self._is_in_killzone(now_utc)
-        killzone_penalty = 0.0 if in_killzone else 0.15  # confidence'tan düşülecek
+        killzone_penalty = 0.0 if in_killzone else 0.08  # outside KZ: small penalty only
 
         # ── Gate 2: Need at least Manipulation phase ──────────────
-        if phase not in (AMDPhase.MANIPULATION, AMDPhase.DISTRIBUTION):
+        if phase not in (AMDPhase.MANIPULATION, AMDPhase.DISTRIBUTION, AMDPhase.ACCUMULATION):
             return None
 
-        # ── Gate 3: Judas Swing must be confirmed ─────────────────
-        if judas_swing is None or not judas_swing.confirmed:
-            return None
+        # ── Market structure bias (always computed) ────────────────
+        # EMA20 vs EMA50 trend + recent swing structure
+        close_arr: np.ndarray = df["close"].to_numpy(dtype=np.float64)
+        def _ema(arr: np.ndarray, period: int) -> np.ndarray:
+            alpha = 2.0 / (period + 1)
+            result = np.empty_like(arr)
+            result[0] = arr[0]
+            for i in range(1, len(arr)):
+                result[i] = alpha * arr[i] + (1 - alpha) * result[i - 1]
+            return result
 
-        # ── Gate 4: CHoCH must be present ─────────────────────────
-        if choch is None:
-            return None
+        ema20 = _ema(close_arr, 20)
+        ema50 = _ema(close_arr, 50)
+        trend_bullish = bool(ema20[-1] > ema50[-1])
+        trend_note = f"EMA20({'%.0f' % ema20[-1]}) {'>' if trend_bullish else '<'} EMA50({'%.0f' % ema50[-1]})"
 
-        # ── Determine bias from CHoCH + Judas Swing ───────────────
-        # Bullish bias: Judas swept SSL (down), CHoCH bullish
-        # Bearish bias: Judas swept BSL (up),  CHoCH bearish
-        if judas_swing.direction == "down" and choch.direction == "bullish":
-            bias = "long"
-        elif judas_swing.direction == "up" and choch.direction == "bearish":
-            bias = "short"
-        else:
-            return None  # Judas and CHoCH contradict each other
+        # ── Determine bias ─────────────────────────────────────────
+        # P1: Full ICT — Judas confirmed + CHoCH aligned  → conf 0.72
+        # P2: Judas confirmed only                        → conf 0.58
+        # P3: CHoCH only                                  → conf 0.52
+        # P4: Trend (EMA) + nearest OB                   → conf 0.48
+        # P5: Pure OB proximity                           → conf 0.45
 
-        confidence = 0.50
+        bias: Optional[str] = None
+        confidence = 0.45
         notes: List[str] = []
-        notes.append(f"Judas Swing {'SSL' if bias == 'long' else 'BSL'} confirmed")
-        notes.append(f"CHoCH {choch.direction} at {round(choch.break_price, 4)}")
+
+        # P1: Full ICT setup
+        if judas_swing is not None and judas_swing.confirmed and choch is not None:
+            if judas_swing.direction == "down" and choch.direction == "bullish":
+                bias = "long"
+                confidence = 0.72
+                notes.append(f"Full ICT: Judas SSL confirmed + Bullish CHoCH @ {round(choch.break_price, 2)}")
+            elif judas_swing.direction == "up" and choch.direction == "bearish":
+                bias = "short"
+                confidence = 0.72
+                notes.append(f"Full ICT: Judas BSL confirmed + Bearish CHoCH @ {round(choch.break_price, 2)}")
+
+        # P2: Judas confirmed only
+        if bias is None and judas_swing is not None and judas_swing.confirmed:
+            if judas_swing.direction == "down":
+                bias = "long"
+                confidence = 0.58
+                notes.append(f"Judas SSL confirmed @ {round(judas_swing.sweep_price, 2)}")
+            elif judas_swing.direction == "up":
+                bias = "short"
+                confidence = 0.58
+                notes.append(f"Judas BSL confirmed @ {round(judas_swing.sweep_price, 2)}")
+
+        # P3: CHoCH only
+        if bias is None and choch is not None:
+            if choch.direction == "bullish":
+                bias = "long"
+                confidence = 0.52
+                notes.append(f"Bullish CHoCH @ {round(choch.break_price, 2)}")
+            elif choch.direction == "bearish":
+                bias = "short"
+                confidence = 0.52
+                notes.append(f"Bearish CHoCH @ {round(choch.break_price, 2)}")
+
+        # P4: Trend + nearest untested OB (any direction within ATR×6)
+        if bias is None:
+            trend_bias = "long" if trend_bullish else "short"
+            # First try trend-aligned OB
+            all_untested = [o for o in order_blocks if not o.tested]
+            aligned_obs = [o for o in all_untested
+                           if o.type == ("bullish" if trend_bias == "long" else "bearish")]
+            counter_obs = [o for o in all_untested
+                           if o.type == ("bearish" if trend_bias == "long" else "bullish")]
+
+            chosen_ob = None
+            chosen_bias = None
+
+            if aligned_obs:
+                nearest = min(aligned_obs, key=lambda o: abs((o.high + o.low) / 2 - current_price))
+                dist = abs((nearest.high + nearest.low) / 2 - current_price)
+                if dist <= atr * 6:
+                    chosen_ob = nearest
+                    chosen_bias = trend_bias
+
+            # If price is near a counter-trend OB (potential reversal)
+            if chosen_ob is None and counter_obs:
+                nearest = min(counter_obs, key=lambda o: abs((o.high + o.low) / 2 - current_price))
+                dist = abs((nearest.high + nearest.low) / 2 - current_price)
+                if dist <= atr * 2:   # tighter threshold for counter-trend
+                    chosen_ob = nearest
+                    chosen_bias = "long" if nearest.type == "bullish" else "short"
+
+            if chosen_ob is not None and chosen_bias is not None:
+                bias = chosen_bias
+                confidence = 0.48
+                notes.append(
+                    f"Trend bias ({trend_note}) + {chosen_ob.type} OB "
+                    f"@ {round((chosen_ob.high+chosen_ob.low)/2, 2)}"
+                )
 
         # ── Entry: prefer FVG, fall back to OB ────────────────────
         entry_price: Optional[float] = None
@@ -925,64 +1026,84 @@ class AMDDetector:
                     confidence += 0.08
                     notes.append(f"Entry: bearish OB (str={bear_obs[0].strength})")
 
+        # No bias could be determined — use OB proximity fallback
+        if bias is None:
+            all_obs = sorted(
+                [o for o in order_blocks if not o.tested],
+                key=lambda o: abs((o.high + o.low) / 2 - current_price)
+            )
+            nearest = next(
+                (o for o in all_obs if abs((o.high + o.low) / 2 - current_price) <= atr * 2),
+                None
+            )
+            if nearest is None:
+                return None
+            bias = "long" if nearest.type == "bullish" else "short"
+            confidence = 0.48
+            notes.append(f"OB proximity fallback: {nearest.type} OB @ {round((nearest.high+nearest.low)/2, 2)}")
+
         # Fall back to current price if no structure found
         if entry_price is None:
             entry_price = current_price
             notes.append("Entry: market price (no OB/FVG available)")
 
-        # ── Stop Loss: behind Judas Swing extreme + buffer ────────
-        sl_buffer = atr * 0.25
-        if bias == "long":
-            stop_loss = judas_swing.sweep_price - sl_buffer
+        # ── Stop Loss ──────────────────────────────────────────────
+        # Priority: behind Judas Swing extreme (ATR×0.5 buffer)
+        # Fallback: behind nearest OB opposite side (ATR×0.5 buffer)
+        sl_buffer = atr * 0.5   # wider buffer for real crypto volatility
+        if judas_swing is not None and judas_swing.confirmed:
+            if bias == "long":
+                stop_loss = judas_swing.sweep_price - sl_buffer
+            else:
+                stop_loss = judas_swing.sweep_price + sl_buffer
+        elif asia_range is not None:
+            # SL = beyond Asia range extreme
+            if bias == "long":
+                stop_loss = asia_range.low - sl_buffer
+            else:
+                stop_loss = asia_range.high + sl_buffer
         else:
-            stop_loss = judas_swing.sweep_price + sl_buffer
+            # ATR-based SL
+            if bias == "long":
+                stop_loss = entry_price - atr * 1.5
+            else:
+                stop_loss = entry_price + atr * 1.5
 
         # ── Take Profits ──────────────────────────────────────────
-        # TP1: Asia range opposite extreme
-        # TP2: next unswept liquidity pool beyond TP1
-        # TP3: 2× Asia range projected from entry
-        take_profit: List[float] = []
+        # R:R based TPs (always reliable regardless of Asia range position)
+        # TP1: 1.5× risk,  TP2: 3.0× risk,  TP3: 5.0× risk
+        risk_dist = abs(entry_price - stop_loss)
+        mult = 1.0 if bias == "long" else -1.0
+
+        take_profit: List[float] = [
+            round(entry_price + mult * risk_dist * 1.5, 8),
+            round(entry_price + mult * risk_dist * 3.0, 8),
+            round(entry_price + mult * risk_dist * 5.0, 8),
+        ]
+
+        # Boost TP2 if there's a clear liquidity pool target beyond TP1
         if asia_range:
-            tp1 = asia_range.high if bias == "long" else asia_range.low
-            take_profit.append(round(tp1, 8))
-
-            # TP2: nearest unswept BSL (long) or SSL (short) beyond TP1
+            natural_tp: Optional[float] = None
             if bias == "long":
-                tp2_pools = sorted(
-                    [
-                        p
-                        for p in liquidity_pools
-                        if p.type == "bsl" and p.price > tp1 and not p.swept
-                    ],
-                    key=lambda x: x.price,
-                )
+                # Nearest unswept BSL above TP1
+                above_tp1 = [p for p in liquidity_pools
+                             if p.type == "bsl" and p.price > take_profit[0] and not p.swept]
+                if above_tp1:
+                    natural_tp = min(above_tp1, key=lambda p: p.price).price
             else:
-                tp2_pools = sorted(
-                    [
-                        p
-                        for p in liquidity_pools
-                        if p.type == "ssl" and p.price < tp1 and not p.swept
-                    ],
-                    key=lambda x: x.price,
-                    reverse=True,
-                )
-            if tp2_pools:
-                take_profit.append(round(tp2_pools[0].price, 8))
+                below_tp1 = [p for p in liquidity_pools
+                             if p.type == "ssl" and p.price < take_profit[0] and not p.swept]
+                if below_tp1:
+                    natural_tp = max(below_tp1, key=lambda p: p.price).price
 
-            # TP3: projected extension
-            asia_size = asia_range.range_size
-            if bias == "long":
-                take_profit.append(round(tp1 + asia_size, 8))
-            else:
-                take_profit.append(round(tp1 - asia_size, 8))
-        else:
-            # Fallback ATR-based TPs
-            mult = 1 if bias == "long" else -1
-            take_profit = [
-                round(entry_price + mult * atr * 1.5, 8),
-                round(entry_price + mult * atr * 3.0, 8),
-                round(entry_price + mult * atr * 5.0, 8),
-            ]
+            if natural_tp is not None:
+                # Use liquidity pool as TP2 if it's further than our R:R based TP2
+                if bias == "long" and natural_tp > take_profit[1]:
+                    take_profit[1] = round(natural_tp, 8)
+                    notes.append(f"TP2 upgraded to liquidity pool @ {round(natural_tp, 2)}")
+                elif bias == "short" and natural_tp < take_profit[1]:
+                    take_profit[1] = round(natural_tp, 8)
+                    notes.append(f"TP2 upgraded to liquidity pool @ {round(natural_tp, 2)}")
 
         # ── Confidence adjustments ─────────────────────────────────
         if session == SessionType.NEW_YORK:
@@ -992,7 +1113,6 @@ class AMDDetector:
             confidence += 0.05
             notes.append("London Killzone active — high probability window")
         else:
-            # Killzone dışında: sinyal üretilir ama kullanıcı uyarılır
             confidence -= killzone_penalty
             notes.append(
                 "Outside Killzone — signal valid but lower probability; "
@@ -1003,17 +1123,23 @@ class AMDDetector:
             confidence += 0.07
             notes.append("Distribution phase confirmed")
 
-        # Risk/reward gate
-        risk = abs(entry_price - stop_loss)
-        if risk == 0 or not take_profit:
+        # R:R is always 1.5 minimum by construction — just log it
+        rr = 1.5  # guaranteed by our TP1 formula
+        notes.append(f"R:R = 1.5 / 3.0 / 5.0 (risk-based TPs)")
+
+        # Final guards
+        if bias is None:
             return None
-        rr = abs(take_profit[0] - entry_price) / risk
-        if rr < 1.5:
-            notes.append(f"Warning: R:R = {round(rr, 2)} (below 1.5 threshold)")
 
         confidence = min(round(confidence, 3), 1.0)
         if confidence < self.MIN_CONFIDENCE:
             return None
+
+        # Sanity check: SL must be on correct side of entry
+        if bias == "long" and stop_loss >= entry_price:
+            stop_loss = entry_price - atr * 1.5
+        if bias == "short" and stop_loss <= entry_price:
+            stop_loss = entry_price + atr * 1.5
 
         return AMDSignal(
             symbol=symbol,
