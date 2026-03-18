@@ -186,8 +186,25 @@ async def startup_event():
         except Exception as e:
             logger.warning(f"Market data polling skipped: {e}")
 
-        # Initialize AMD detector (now uses binance_ws directly via module import)
+        # Initialize AMD detector
         amd_detector.initialize()
+
+        # Auto-tuner: run initial tune after 30s, then every 3 days
+        async def _auto_tune_loop():
+            import asyncio as _asyncio
+            await _asyncio.sleep(30)  # wait for services to warm up
+            from app.trading.auto_tuner import tune_all_coins
+            while True:
+                try:
+                    logger.info("🔧 Auto-tuner starting (coin parameter optimization)...")
+                    results = await tune_all_coins(binance_ws)
+                    tuned = [k for k, v in results.items() if "error" not in v]
+                    logger.info(f"🔧 Auto-tuner complete: {len(tuned)}/{len(results)} coins tuned")
+                except Exception as e:
+                    logger.error(f"Auto-tuner error: {e}")
+                await _asyncio.sleep(3 * 24 * 3600)  # 3 days
+
+        asyncio.create_task(_auto_tune_loop())
 
         logger.info("All services started successfully")
 
@@ -651,7 +668,6 @@ async def get_signal_performance(
         # ── Step 2: Fetch klines and compute (first time or stale cache) ──
         klines = await binance_ws.fetch_historical_klines(symbol, interval, limit)
         if not klines or len(klines) < 50:
-            # Fallback: return cached if available
             if cached_signals:
                 return _build_response(symbol, interval, cached_signals)
             return {"status": "error", "message": "Insufficient kline data"}
@@ -659,13 +675,25 @@ async def get_signal_performance(
         import pandas as pd
         import numpy as np
 
+        # Load coin-specific tuned parameters (falls back to defaults)
+        from app.trading.auto_tuner import load_params_from_db
+        coin_params_raw = load_params_from_db(symbol, interval)
+        coin_params = {
+            "min_confluence":   coin_params_raw["min_confluence"] if coin_params_raw else 35,
+            "min_volume_ratio": coin_params_raw["min_volume_ratio"] if coin_params_raw else 1.3,
+            "sl_atr_mult":      coin_params_raw["sl_atr_mult"] if coin_params_raw else 1.3,
+            "require_session":  coin_params_raw["require_session"] if coin_params_raw else False,
+            "short_min_conf":   coin_params_raw["short_min_conf"] if coin_params_raw else 35,
+            "long_min_conf":    coin_params_raw["long_min_conf"] if coin_params_raw else 35,
+        }
+
         df = pd.DataFrame(klines)
         df["timestamp"] = pd.to_datetime(df["timestamp"])
         for col in ["open", "high", "low", "close", "volume"]:
             df[col] = df[col].astype(float)
 
         signals = []
-        window = 40   # wider window for AMD pattern
+        window = 40
 
         for i in range(window, len(df) - 5):
             seg    = df.iloc[i - window: i + 1]
@@ -764,7 +792,7 @@ async def get_signal_performance(
             last_vol = float(last["volume"])
             seg_avg_vol = float(seg["volume"].mean())
             vol_ratio = last_vol / seg_avg_vol if seg_avg_vol > 0 else 1.0
-            if vol_ratio > 1.3:
+            if vol_ratio > coin_params["min_volume_ratio"]:
                 sources.append(f"Volume: elevated ({vol_ratio:.1f}x avg)")
                 confluence_score += 15
 
@@ -776,25 +804,24 @@ async def get_signal_performance(
                 confluence_score += 10
 
             # ═══════════════════════════════════════════════════════════
-            # WIN RATE FILTERS (based on backtest analysis):
-            #   conf <35  → 36% WR (garbage)
-            #   no session + no volume → 45% WR
-            #   session OR volume → 79-83% WR
+            # ADAPTIVE FILTERS (coin-specific, auto-tuned every 3 days)
             # ═══════════════════════════════════════════════════════════
 
-            # Filter 1: Minimum confluence score
-            if confluence_score < 35:
+            # Filter 1: Direction-specific min confluence
+            effective_min = (coin_params["long_min_conf"] if sig_type == "long"
+                             else coin_params["short_min_conf"])
+            if confluence_score < max(coin_params["min_confluence"], effective_min):
                 continue
 
             # Filter 2: Must have at least one of: session, volume, AMD sweep
             has_session = in_session
-            has_volume  = vol_ratio > 1.3
-            has_amd     = confluence_score >= 60  # AMD sweep gives 40+20=60
+            has_volume  = vol_ratio > coin_params["min_volume_ratio"]
+            has_amd     = confluence_score >= 60
             if not (has_session or has_volume or has_amd):
                 continue
 
-            # TP/SL calculation — wider SL to avoid stop hunts
-            sl_mult = 1.3  # ATR multiplier for SL (was 1.0, losses avg 9 candles = too close)
+            # TP/SL calculation — coin-specific SL multiplier
+            sl_mult = coin_params["sl_atr_mult"]
             if sig_type == "long":
                 sl      = entry - atr * sl_mult
                 tp1     = entry + abs(entry - sl) * 1.5
@@ -1319,6 +1346,44 @@ async def get_statarb(request: Request):
         return {"status": "success", "data": data}
     except Exception as e:
         logger.error(f"StatArb error: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@app.post("/api/v1/tune")
+async def trigger_tune():
+    """Manually trigger auto-tuner for all coins."""
+    try:
+        from app.trading.auto_tuner import tune_all_coins
+        results = await tune_all_coins(binance_ws)
+        # Clear signal cache so next request uses new params
+        from app.core.db import get_conn
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("TRUNCATE signal_cache")
+        return {"status": "success", "data": results}
+    except Exception as e:
+        logger.error(f"Manual tune error: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@app.get("/api/v1/tune/status")
+async def tune_status():
+    """Get current coin parameters for all tuned coins."""
+    try:
+        from app.core.db import get_conn
+        import psycopg2.extras
+        with get_conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT * FROM coin_parameters ORDER BY symbol")
+                rows = cur.fetchall()
+        return {
+            "status": "success",
+            "data": {
+                "coins_tuned": len(rows),
+                "parameters": [dict(r) for r in rows],
+            },
+        }
+    except Exception as e:
         return {"status": "error", "message": str(e)}
 
 
