@@ -1328,6 +1328,282 @@ async def get_trade_history(symbol: str = "BTCUSDT", limit: int = 50):
         return {"status": "error", "message": str(e)}
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# FUTURES TRADING (USDT-M) — max 3x leverage
+# ═══════════════════════════════════════════════════════════════════════════════
+
+FUTURES_BASE = "https://fapi.binance.com"
+MAX_LEVERAGE = 3
+
+
+def _futures_sign(params: str, secret: str) -> str:
+    import hmac, hashlib
+    return hmac.new(secret.encode(), params.encode(), hashlib.sha256).hexdigest()
+
+
+@app.get("/api/v1/futures/account")
+async def get_futures_account():
+    """Get Binance Futures account info — balances, positions, leverage."""
+    try:
+        import time
+        import httpx
+        key    = settings.BINANCE_API_KEY
+        secret = settings.BINANCE_SECRET_KEY
+        if not key or not secret:
+            return {"status": "error", "message": "API key not configured"}
+
+        ts  = int(time.time() * 1000)
+        msg = f"timestamp={ts}"
+        sig = _futures_sign(msg, secret)
+
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(
+                f"{FUTURES_BASE}/fapi/v2/account?{msg}&signature={sig}",
+                headers={"X-MBX-APIKEY": key},
+            )
+        d = r.json()
+        if "msg" in d and "code" in d:
+            return {"status": "error", "message": d["msg"], "code": d["code"]}
+
+        # Active positions (non-zero)
+        positions = [
+            {
+                "symbol":         p["symbol"],
+                "side":           "LONG" if float(p["positionAmt"]) > 0 else "SHORT" if float(p["positionAmt"]) < 0 else "NONE",
+                "size":           abs(float(p["positionAmt"])),
+                "entry_price":    float(p["entryPrice"]),
+                "mark_price":     float(p.get("markPrice", 0)),
+                "unrealized_pnl": float(p["unrealizedProfit"]),
+                "leverage":       int(p["leverage"]),
+                "margin_type":    p.get("marginType", "cross"),
+                "notional":       abs(float(p.get("notional", 0))),
+            }
+            for p in d.get("positions", [])
+            if abs(float(p.get("positionAmt", 0))) > 0
+        ]
+
+        return {
+            "status": "success",
+            "data": {
+                "total_balance":     float(d.get("totalWalletBalance", 0)),
+                "available_balance": float(d.get("availableBalance", 0)),
+                "total_unrealized":  float(d.get("totalUnrealizedProfit", 0)),
+                "total_margin":      float(d.get("totalMarginBalance", 0)),
+                "can_trade":         d.get("canTrade", False),
+                "positions":         positions,
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+@app.post("/api/v1/futures/leverage")
+async def set_futures_leverage(request: Request):
+    """
+    Set leverage for a symbol. Max 3x enforced.
+    Body: { "symbol": "BTCUSDT", "leverage": 2 }
+    """
+    try:
+        import time
+        import httpx
+        body = await request.json()
+        key    = settings.BINANCE_API_KEY
+        secret = settings.BINANCE_SECRET_KEY
+        if not key or not secret:
+            return {"status": "error", "message": "API key not configured"}
+
+        symbol   = body.get("symbol", "BTCUSDT").replace("/", "")
+        leverage = min(int(body.get("leverage", 1)), MAX_LEVERAGE)  # hard cap at 3x
+
+        ts  = int(time.time() * 1000)
+        msg = f"symbol={symbol}&leverage={leverage}&timestamp={ts}"
+        sig = _futures_sign(msg, secret)
+
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(
+                f"{FUTURES_BASE}/fapi/v1/leverage?{msg}&signature={sig}",
+                headers={"X-MBX-APIKEY": key},
+            )
+        d = r.json()
+        if "msg" in d and "code" in d and d.get("code", 0) < 0:
+            return {"status": "error", "message": d["msg"], "code": d["code"]}
+
+        return {
+            "status": "success",
+            "data": {
+                "symbol":        d.get("symbol", symbol),
+                "leverage":      int(d.get("leverage", leverage)),
+                "max_notional":  d.get("maxNotionalValue", ""),
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+@app.post("/api/v1/futures/order")
+async def place_futures_order(request: Request):
+    """
+    Place a Futures USDT-M market order. Max 3x leverage enforced.
+    Body: {
+        "symbol": "BTCUSDT",
+        "side": "BUY" | "SELL",
+        "usdt_amount": 100,
+        "leverage": 2,
+        "position_side": "LONG" | "SHORT"  (hedge mode) or omit for one-way
+    }
+
+    BUY+LONG  = open long    | SELL+LONG  = close long
+    SELL+SHORT = open short  | BUY+SHORT  = close short
+    """
+    try:
+        import time, math
+        import httpx
+        body = await request.json()
+        key    = settings.BINANCE_API_KEY
+        secret = settings.BINANCE_SECRET_KEY
+        if not key or not secret:
+            return {"status": "error", "message": "API key not configured"}
+
+        symbol      = body.get("symbol", "BTCUSDT").replace("/", "")
+        side        = body.get("side", "BUY").upper()
+        usdt_amount = float(body.get("usdt_amount", 0))
+        leverage    = min(int(body.get("leverage", 1)), MAX_LEVERAGE)
+
+        if usdt_amount <= 0:
+            return {"status": "error", "message": "usdt_amount must be > 0"}
+        if leverage < 1 or leverage > MAX_LEVERAGE:
+            return {"status": "error", "message": f"Leverage must be 1-{MAX_LEVERAGE}x"}
+
+        # 1. Set leverage first
+        ts  = int(time.time() * 1000)
+        lev_msg = f"symbol={symbol}&leverage={leverage}&timestamp={ts}"
+        lev_sig = _futures_sign(lev_msg, secret)
+
+        async with httpx.AsyncClient(timeout=10) as client:
+            await client.post(
+                f"{FUTURES_BASE}/fapi/v1/leverage?{lev_msg}&signature={lev_sig}",
+                headers={"X-MBX-APIKEY": key},
+            )
+
+        # 2. Get current price
+        async with httpx.AsyncClient(timeout=5) as client:
+            pr = (await client.get(
+                f"{FUTURES_BASE}/fapi/v1/ticker/price?symbol={symbol}"
+            )).json()
+        price = float(pr.get("price", 0))
+        if price == 0:
+            return {"status": "error", "message": f"Cannot fetch price for {symbol}"}
+
+        # 3. Calculate quantity — leveraged notional / price
+        notional = usdt_amount * leverage
+        qty = math.floor(notional / price * 1000) / 1000  # 3 decimal precision
+
+        # 4. Place market order
+        ts  = int(time.time() * 1000)
+        params = f"symbol={symbol}&side={side}&type=MARKET&quantity={qty}&timestamp={ts}"
+        # Add positionSide if provided (hedge mode)
+        pos_side = body.get("position_side", "").upper()
+        if pos_side in ("LONG", "SHORT"):
+            params += f"&positionSide={pos_side}"
+        sig = _futures_sign(params, secret)
+
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.post(
+                f"{FUTURES_BASE}/fapi/v1/order?{params}&signature={sig}",
+                headers={"X-MBX-APIKEY": key},
+            )
+        d = r.json()
+
+        if "orderId" not in d:
+            return {"status": "error", "message": d.get("msg", "Order failed"), "code": d.get("code")}
+
+        executed_qty = float(d.get("executedQty", 0))
+        cum_quote    = float(d.get("cumQuote", 0))
+        avg_price    = cum_quote / executed_qty if executed_qty > 0 else price
+
+        return {
+            "status": "success",
+            "data": {
+                "order_id":     d["orderId"],
+                "symbol":       d["symbol"],
+                "side":         d["side"],
+                "position_side":d.get("positionSide", "BOTH"),
+                "status":       d["status"],
+                "qty":          executed_qty,
+                "avg_price":    round(avg_price, 4),
+                "leverage":     leverage,
+                "notional":     round(executed_qty * avg_price, 2),
+                "margin_used":  round(executed_qty * avg_price / leverage, 2),
+                "timestamp":    d.get("updateTime"),
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+@app.post("/api/v1/futures/close")
+async def close_futures_position(request: Request):
+    """
+    Close an entire futures position for a symbol.
+    Body: { "symbol": "BTCUSDT" }
+    """
+    try:
+        import time
+        import httpx
+        body = await request.json()
+        key    = settings.BINANCE_API_KEY
+        secret = settings.BINANCE_SECRET_KEY
+        symbol = body.get("symbol", "BTCUSDT").replace("/", "")
+
+        # Get current position
+        ts  = int(time.time() * 1000)
+        msg = f"timestamp={ts}"
+        sig = _futures_sign(msg, secret)
+
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(
+                f"{FUTURES_BASE}/fapi/v2/positionRisk?{msg}&signature={sig}",
+                headers={"X-MBX-APIKEY": key},
+            )
+        positions = r.json()
+        if isinstance(positions, dict) and "msg" in positions:
+            return {"status": "error", "message": positions["msg"]}
+
+        pos = next((p for p in positions if p["symbol"] == symbol and abs(float(p["positionAmt"])) > 0), None)
+        if not pos:
+            return {"status": "error", "message": f"No open position for {symbol}"}
+
+        amt = float(pos["positionAmt"])
+        close_side = "SELL" if amt > 0 else "BUY"
+        close_qty  = abs(amt)
+
+        ts  = int(time.time() * 1000)
+        params = f"symbol={symbol}&side={close_side}&type=MARKET&quantity={close_qty}&reduceOnly=true&timestamp={ts}"
+        sig = _futures_sign(params, secret)
+
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.post(
+                f"{FUTURES_BASE}/fapi/v1/order?{params}&signature={sig}",
+                headers={"X-MBX-APIKEY": key},
+            )
+        d = r.json()
+        if "orderId" not in d:
+            return {"status": "error", "message": d.get("msg", "Close failed")}
+
+        return {
+            "status": "success",
+            "data": {
+                "order_id":     d["orderId"],
+                "symbol":       d["symbol"],
+                "side":         close_side,
+                "closed_qty":   close_qty,
+                "status":       d["status"],
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
 @app.get("/health")
 async def health_check():
     """Health check endpoint"""
