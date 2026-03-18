@@ -14,7 +14,7 @@ import json
 import logging
 import os
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Dict, Any
 
 from app.core.config import settings
@@ -189,20 +189,39 @@ async def startup_event():
         # Initialize AMD detector
         amd_detector.initialize()
 
-        # Auto-tuner: run initial tune after 30s, then every 3 days
+        # Auto-tuner: initial run 60s after startup, then daily at 04:00 UTC
         async def _auto_tune_loop():
             import asyncio as _asyncio
-            await _asyncio.sleep(30)  # wait for services to warm up
             from app.trading.auto_tuner import tune_all_coins
+
+            # Initial tune after startup warmup
+            await _asyncio.sleep(60)
+            try:
+                logger.info("Auto-tuner: initial run starting...")
+                results = await tune_all_coins(binance_ws)
+                tuned = [k for k, v in results.items() if "error" not in v]
+                logger.info(f"Auto-tuner: initial run complete — {len(tuned)}/{len(results)} coins")
+            except Exception as e:
+                logger.error(f"Auto-tuner initial error: {e}")
+
+            # Daily schedule at 04:00 UTC
             while True:
+                now = datetime.utcnow()
+                # Calculate seconds until next 04:00 UTC
+                next_run = now.replace(hour=4, minute=0, second=0, microsecond=0)
+                if now.hour >= 4:
+                    next_run += timedelta(days=1)
+                wait_sec = (next_run - now).total_seconds()
+                logger.info(f"Auto-tuner: next run at {next_run.isoformat()} UTC ({wait_sec/3600:.1f}h)")
+                await _asyncio.sleep(wait_sec)
+
                 try:
-                    logger.info("🔧 Auto-tuner starting (coin parameter optimization)...")
+                    logger.info("Auto-tuner: daily tune starting...")
                     results = await tune_all_coins(binance_ws)
                     tuned = [k for k, v in results.items() if "error" not in v]
-                    logger.info(f"🔧 Auto-tuner complete: {len(tuned)}/{len(results)} coins tuned")
+                    logger.info(f"Auto-tuner: daily tune complete — {len(tuned)}/{len(results)} coins")
                 except Exception as e:
-                    logger.error(f"Auto-tuner error: {e}")
-                await _asyncio.sleep(3 * 24 * 3600)  # 3 days
+                    logger.error(f"Auto-tuner daily error: {e}")
 
         asyncio.create_task(_auto_tune_loop())
 
@@ -674,6 +693,12 @@ async def get_signal_performance(
 
         import pandas as pd
         import numpy as np
+
+        # Persist klines to DB for future use (auto-tuner, historical queries)
+        try:
+            upsert_klines(symbol, interval, klines)
+        except Exception as kl_err:
+            logger.warning(f"Kline cache write failed: {kl_err}")
 
         # Load coin-specific tuned parameters (falls back to defaults)
         from app.trading.auto_tuner import load_params_from_db

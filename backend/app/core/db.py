@@ -192,6 +192,41 @@ def upsert_klines(symbol: str, interval: str, klines: List[Dict[str, Any]]):
             )
 
 
+def get_last_kline_timestamp(symbol: str, interval: str) -> Optional[datetime]:
+    """Return the most recent kline timestamp in cache."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT MAX(timestamp) FROM kline_cache WHERE symbol=%s AND interval=%s",
+                (symbol, interval),
+            )
+            row = cur.fetchone()
+            return row[0] if row and row[0] else None
+
+
+def get_klines_as_df(symbol: str, interval: str, limit: int = 720):
+    """Load klines from DB as pandas DataFrame, most recent `limit` rows."""
+    import pandas as pd
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """SELECT timestamp, open, high, low, close, volume
+                   FROM kline_cache
+                   WHERE symbol=%s AND interval=%s
+                   ORDER BY timestamp DESC
+                   LIMIT %s""",
+                (symbol, interval, limit),
+            )
+            rows = cur.fetchall()
+    if not rows:
+        return None
+    df = pd.DataFrame([dict(r) for r in reversed(rows)])
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = df[col].astype(float)
+    return df
+
+
 def get_kline_count(symbol: str, interval: str) -> int:
     with get_conn() as conn:
         with conn.cursor() as cur:

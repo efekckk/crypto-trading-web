@@ -383,28 +383,79 @@ def load_params_from_db(symbol: str, interval: str = "1h") -> Optional[Dict[str,
 
 # ── Main tuning job ───────────────────────────────────────────────────────────
 
+async def _get_klines_db_first(
+    symbol: str, interval: str, limit: int, binance_ws
+) -> Optional[pd.DataFrame]:
+    """
+    DB-first kline loading:
+      1. Check kline_cache in DB
+      2. If missing or stale, fetch delta from Binance and upsert
+      3. Return DataFrame from DB
+    """
+    from app.core.db import (
+        get_klines_as_df, get_last_kline_timestamp,
+        upsert_klines, get_kline_count,
+    )
+
+    db_count = get_kline_count(symbol, interval)
+    last_ts  = get_last_kline_timestamp(symbol, interval)
+    now      = datetime.utcnow()
+
+    needs_fetch = False
+    fetch_limit = limit
+
+    if db_count < limit * 0.8:
+        # Not enough in DB — full fetch
+        needs_fetch = True
+        fetch_limit = limit
+    elif last_ts and (now - last_ts).total_seconds() > 7200:
+        # DB has data but stale (>2 hours) — fetch only delta
+        needs_fetch = True
+        # Calculate how many new candles since last cached
+        interval_seconds = {"1h": 3600, "4h": 14400, "1d": 86400}.get(interval, 3600)
+        delta_bars = int((now - last_ts).total_seconds() / interval_seconds) + 5  # +5 safety margin
+        fetch_limit = min(delta_bars, 200)
+
+    if needs_fetch:
+        try:
+            klines = await binance_ws.fetch_historical_klines(symbol, interval, fetch_limit)
+            if klines:
+                upsert_klines(symbol, interval, klines)
+                logger.info(f"Kline cache updated: {symbol}/{interval} +{len(klines)} bars")
+        except Exception as e:
+            logger.warning(f"Kline fetch failed for {symbol}/{interval}: {e}")
+
+    # Always read from DB
+    df = get_klines_as_df(symbol, interval, limit)
+    return df
+
+
 async def tune_all_coins(binance_ws) -> Dict[str, Any]:
     """
-    Full tuning run for all coins. Called by scheduler every 3 days.
-    Returns summary dict.
+    Full tuning run for all coins. Called by scheduler daily at 04:00 UTC.
+    Uses DB-first kline loading (no unnecessary Binance calls).
     """
     results = {}
     for symbol in ALL_COINS:
         for interval in INTERVALS:
             try:
                 logger.info(f"Tuning {symbol}/{interval}...")
-                klines = await binance_ws.fetch_historical_klines(symbol, interval, 720)
-                if not klines or len(klines) < 100:
-                    logger.warning(f"Insufficient data for {symbol}/{interval}")
+                df = await _get_klines_db_first(symbol, interval, 720, binance_ws)
+                if df is None or len(df) < 100:
+                    logger.warning(f"Insufficient data for {symbol}/{interval} ({len(df) if df is not None else 0} bars)")
                     continue
-
-                df = pd.DataFrame(klines)
-                df["timestamp"] = pd.to_datetime(df["timestamp"])
-                for col in ["open", "high", "low", "close", "volume"]:
-                    df[col] = df[col].astype(float)
 
                 optimal = find_optimal_params(df)
                 save_params_to_db(symbol, interval, optimal)
+
+                # Also clear signal cache for this coin so fresh params take effect
+                from app.core.db import get_conn
+                with get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM signal_cache WHERE symbol=%s AND interval=%s",
+                            (symbol, interval),
+                        )
 
                 key = f"{symbol}/{interval}"
                 results[key] = {
