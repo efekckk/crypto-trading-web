@@ -468,19 +468,192 @@ async def get_stream_status():
     }
 
 
+def _sig_to_cache(s: dict) -> dict:
+    """Convert a DB row dict to a cache-compatible dict for upsert."""
+    return {
+        "timestamp":        s.get("timestamp"),
+        "type":             s.get("type"),
+        "entry":            s.get("entry_price") or s.get("entry"),
+        "sl":               s.get("stop_loss") or s.get("sl"),
+        "tp1":              s.get("tp1"),
+        "tp2":              s.get("tp2", 0),
+        "sl_pct":           s.get("sl_pct", 0),
+        "tp1_pct":          s.get("tp1_pct", 0),
+        "tp2_pct":          s.get("tp2_pct", 0),
+        "outcome":          s.get("outcome", "open"),
+        "exit_price":       s.get("exit_price"),
+        "exit_candle":      s.get("exit_candle"),
+        "pnl_pct":          s.get("pnl_pct", 0),
+        "rr":               s.get("rr", 1.5),
+        "confluence_score": s.get("confluence_score", 0),
+        "sources":          s.get("sources", []),
+    }
+
+
+def _update_open_outcomes(open_sigs: list, klines: list):
+    """Check if any open signals have hit TP/SL in fresh klines."""
+    import json as _json
+    for s in open_sigs:
+        entry = float(s.get("entry_price") or s.get("entry", 0))
+        sl    = float(s.get("stop_loss") or s.get("sl", 0))
+        tp1   = float(s.get("tp1", 0))
+        tp2   = float(s.get("tp2", 0))
+        sig_type = s.get("type", "long")
+        if not entry or not sl:
+            continue
+        for k in klines:
+            fh = float(k.get("high", 0))
+            fl = float(k.get("low", 0))
+            if sig_type == "long":
+                if fl <= sl:
+                    s["outcome"] = "sl"; s["pnl_pct"] = -abs(entry - sl) / entry * 100; break
+                if tp2 and fh >= tp2:
+                    s["outcome"] = "tp2"; s["pnl_pct"] = abs(tp2 - entry) / entry * 100; break
+                if tp1 and fh >= tp1:
+                    s["outcome"] = "tp1"; s["pnl_pct"] = abs(tp1 - entry) / entry * 100; break
+            else:
+                if fh >= sl:
+                    s["outcome"] = "sl"; s["pnl_pct"] = -abs(sl - entry) / entry * 100; break
+                if tp2 and fl <= tp2:
+                    s["outcome"] = "tp2"; s["pnl_pct"] = abs(entry - tp2) / entry * 100; break
+                if tp1 and fl <= tp1:
+                    s["outcome"] = "tp1"; s["pnl_pct"] = abs(entry - tp1) / entry * 100; break
+
+
+def _build_response(symbol: str, interval: str, cached_signals: list) -> dict:
+    """Build the full response from cached signal rows."""
+    import json as _json
+    import numpy as np
+    signals = []
+    for idx, s in enumerate(cached_signals):
+        ts = s.get("timestamp")
+        if hasattr(ts, "isoformat"):
+            ts = ts.isoformat()
+        sources_raw = s.get("sources", "[]")
+        if isinstance(sources_raw, str):
+            try: sources_raw = _json.loads(sources_raw)
+            except: sources_raw = []
+        signals.append({
+            "id":               idx + 1,
+            "timestamp":        ts,
+            "type":             s.get("type"),
+            "entry":            float(s.get("entry_price") or s.get("entry", 0)),
+            "sl":               float(s.get("stop_loss") or s.get("sl", 0)),
+            "tp1":              float(s.get("tp1", 0)),
+            "tp2":              float(s.get("tp2", 0)),
+            "sl_pct":           float(s.get("sl_pct", 0)),
+            "tp1_pct":          float(s.get("tp1_pct", 0)),
+            "tp2_pct":          float(s.get("tp2_pct", 0)),
+            "outcome":          s.get("outcome", "open"),
+            "exit_price":       s.get("exit_price"),
+            "exit_candle":      s.get("exit_candle"),
+            "pnl_pct":          float(s.get("pnl_pct", 0)),
+            "rr":               float(s.get("rr", 1.5)),
+            "confluence_score": int(s.get("confluence_score", 0)),
+            "sources":          sources_raw,
+        })
+
+    # Stats
+    wins   = [s for s in signals if s["outcome"] in ("tp1", "tp2")]
+    losses = [s for s in signals if s["outcome"] == "sl"]
+    closed = [s for s in signals if s["outcome"] != "open"]
+
+    equity = 100.0
+    curve  = []
+    for s in signals:
+        equity += equity * s["pnl_pct"] / 100
+        curve.append({"timestamp": s["timestamp"], "equity": round(equity, 2),
+                       "pnl_pct": s["pnl_pct"], "outcome": s["outcome"]})
+
+    total     = len(signals)
+    win_rate  = round(len(wins) / len(closed) * 100, 1) if closed else 0
+    total_pnl = round(equity - 100, 2)
+    avg_win   = round(float(np.mean([s["pnl_pct"] for s in wins])), 3) if wins else 0
+    avg_loss  = round(float(np.mean([s["pnl_pct"] for s in losses])), 3) if losses else 0
+
+    sim_balance = 100.0
+    for s in signals:
+        if s["outcome"] != "open":
+            sim_balance += 100.0 * s["pnl_pct"] / 100
+    sim_total_return = round((sim_balance - 100) / 100 * 100, 2)
+
+    peak = 100.0; max_dd = 0.0
+    for pt in curve:
+        if pt["equity"] > peak: peak = pt["equity"]
+        dd = (peak - pt["equity"]) / peak * 100
+        if dd > max_dd: max_dd = dd
+
+    closed_pnls = [s["pnl_pct"] for s in closed]
+    sharpe = 0
+    if len(closed_pnls) >= 2:
+        m = float(np.mean(closed_pnls)); sd = float(np.std(closed_pnls))
+        sharpe = round(m / sd * np.sqrt(len(closed_pnls)), 2) if sd > 0 else 0
+
+    return {
+        "status": "success",
+        "data": {
+            "symbol": symbol, "interval": interval,
+            "signals": signals, "equity_curve": curve,
+            "stats": {
+                "total": total, "wins": len(wins), "losses": len(losses),
+                "open": len([s for s in signals if s["outcome"] == "open"]),
+                "win_rate": win_rate, "total_pnl": total_pnl,
+                "avg_win": avg_win, "avg_loss": avg_loss,
+                "profit_factor": round(abs(avg_win * len(wins)) / abs(avg_loss * len(losses)), 2)
+                    if losses and avg_loss != 0 else 0,
+                "sim_balance": round(sim_balance, 2),
+                "sim_total_pnl": round(sim_balance - 100, 2),
+                "sim_total_return": sim_total_return,
+                "max_drawdown": round(max_dd, 2),
+                "sharpe": sharpe,
+            },
+        },
+    }
+
+
 @app.get("/api/v1/signals/performance")
 async def get_signal_performance(
     symbol: str = "BTCUSDT",
     interval: str = "1h",
-    limit: int = 300,
+    limit: int = 720,
 ):
     """
     Backtest AMD order-block signals on real Binance kline data.
-    Returns per-signal outcome (TP1/TP2/SL hit) and an equity curve.
+    Uses PostgreSQL cache: first request computes all, subsequent requests
+    only compute NEW candles (incremental).
     """
     try:
+        from app.core.db import (
+            get_cached_signals, get_last_cached_timestamp,
+            upsert_signals, upsert_klines, get_cached_klines,
+        )
+        from datetime import timedelta
+
+        # ── Step 1: Check DB cache ──────────────────────────────────
+        last_cached = get_last_cached_timestamp(symbol, interval)
+        cached_signals = get_cached_signals(symbol, interval) if last_cached else []
+
+        # If we have recent cache (< 1 hour old), return it directly
+        now = datetime.utcnow()
+        if last_cached and (now - last_cached).total_seconds() < 3600 and len(cached_signals) > 0:
+            # Update outcomes of "open" signals with fresh klines (quick)
+            open_sigs = [s for s in cached_signals if s["outcome"] == "open"]
+            if open_sigs:
+                # Fetch only last 60 candles to check outcomes
+                fresh_klines = await binance_ws.fetch_historical_klines(symbol, interval, 60)
+                if fresh_klines:
+                    _update_open_outcomes(open_sigs, fresh_klines)
+                    upsert_signals(symbol, interval, [_sig_to_cache(s) for s in open_sigs])
+                    cached_signals = get_cached_signals(symbol, interval)
+
+            return _build_response(symbol, interval, cached_signals)
+
+        # ── Step 2: Fetch klines and compute (first time or stale cache) ──
         klines = await binance_ws.fetch_historical_klines(symbol, interval, limit)
         if not klines or len(klines) < 50:
+            # Fallback: return cached if available
+            if cached_signals:
+                return _build_response(symbol, interval, cached_signals)
             return {"status": "error", "message": "Insufficient kline data"}
 
         import pandas as pd
@@ -673,14 +846,41 @@ async def get_signal_performance(
                 "sources":          sources,
             })
 
-        # Keep only most recent 60 signals (no duplicates within 3 candles)
+        # Remove duplicate signals within 3 candles (but keep all)
         filtered = []
         last_i = -5
         for idx, s in enumerate(signals):
             if idx - last_i >= 3:
                 filtered.append(s)
                 last_i = idx
-        signals = filtered[-60:]
+        signals = filtered  # no truncation — show all
+
+        # ── Save to DB cache ──────────────────────────────────────
+        try:
+            cache_rows = []
+            for s in signals:
+                cache_rows.append({
+                    "timestamp": s["timestamp"],
+                    "type":      s["type"],
+                    "entry":     s["entry"],
+                    "sl":        s["sl"],
+                    "tp1":       s["tp1"],
+                    "tp2":       s["tp2"],
+                    "sl_pct":    s.get("sl_pct", 0),
+                    "tp1_pct":   s.get("tp1_pct", 0),
+                    "tp2_pct":   s.get("tp2_pct", 0),
+                    "outcome":   s["outcome"],
+                    "exit_price": s.get("exit_price"),
+                    "exit_candle": s.get("exit_candle"),
+                    "pnl_pct":   s["pnl_pct"],
+                    "rr":        s.get("rr", 1.5),
+                    "confluence_score": s.get("confluence_score", 0),
+                    "sources":   s.get("sources", []),
+                })
+            upsert_signals(symbol, interval, cache_rows)
+            logger.info(f"Cached {len(cache_rows)} signals for {symbol}/{interval}")
+        except Exception as cache_err:
+            logger.warning(f"Signal cache write failed: {cache_err}")
 
         # Equity curve (cumulative PnL %, starting at 100)
         equity = 100.0
@@ -697,11 +897,41 @@ async def get_signal_performance(
                 "outcome":   s["outcome"],
             })
 
-        total    = len(signals)
-        win_rate = round(len(wins) / total * 100, 1) if total > 0 else 0
-        total_pnl = round(equity - 100, 2)
+        total     = len(signals)
+        closed    = [s for s in signals if s["outcome"] != "open"]
+        win_rate  = round(len(wins) / len(closed) * 100, 1) if closed else 0
+        total_pnl = round(equity - 100, 2)   # compound return on $100
+
         avg_win  = round(float(np.mean([s["pnl_pct"] for s in wins])), 3)   if wins   else 0
         avg_loss = round(float(np.mean([s["pnl_pct"] for s in losses])), 3) if losses else 0
+
+        # Simulation: $100 per trade, fixed size (not compounding)
+        sim_balance = 100.0
+        sim_per_trade = 100.0
+        for s in signals:
+            if s["outcome"] != "open":
+                sim_balance += sim_per_trade * s["pnl_pct"] / 100
+        sim_total_pnl   = round(sim_balance - 100.0, 2)
+        sim_total_return = round((sim_balance - 100.0) / 100.0 * 100, 2)  # as %
+
+        # Max drawdown on equity curve
+        peak = 100.0
+        max_dd = 0.0
+        for pt in curve:
+            if pt["equity"] > peak:
+                peak = pt["equity"]
+            dd = (peak - pt["equity"]) / peak * 100
+            if dd > max_dd:
+                max_dd = dd
+
+        # Sharpe-like: mean(pnl) / std(pnl) × sqrt(total)
+        closed_pnls = [s["pnl_pct"] for s in closed]
+        if len(closed_pnls) >= 2:
+            pnl_mean = float(np.mean(closed_pnls))
+            pnl_std  = float(np.std(closed_pnls))
+            sharpe   = round(pnl_mean / pnl_std * np.sqrt(len(closed_pnls)), 2) if pnl_std > 0 else 0
+        else:
+            sharpe = 0
 
         return {
             "status": "success",
@@ -716,11 +946,17 @@ async def get_signal_performance(
                     "losses":     len(losses),
                     "open":       len([s for s in signals if s["outcome"] == "open"]),
                     "win_rate":   win_rate,
-                    "total_pnl":  total_pnl,
+                    "total_pnl":  total_pnl,          # compound $100 return %
                     "avg_win":    avg_win,
                     "avg_loss":   avg_loss,
                     "profit_factor": round(abs(avg_win * len(wins)) / abs(avg_loss * len(losses)), 2)
                         if losses and avg_loss != 0 else 0,
+                    # Simulation stats
+                    "sim_balance":      round(sim_balance, 2),   # $100 → $X
+                    "sim_total_pnl":    sim_total_pnl,           # net $ gain/loss
+                    "sim_total_return": sim_total_return,         # net %
+                    "max_drawdown":     round(max_dd, 2),
+                    "sharpe":           sharpe,
                 },
             },
         }

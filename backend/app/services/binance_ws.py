@@ -379,45 +379,59 @@ class BinanceWebSocketService:
         self, symbol: str, interval: str = "1h", limit: int = 500
     ) -> List[Dict[str, Any]]:
         """
-        Fetch historical kline/candlestick data via REST API (no auth required)
-        Returns list of OHLCV dicts
+        Fetch historical kline/candlestick data via REST API (no auth required).
+        Supports >1000 candles via paginated requests (Binance max 1000/call).
         """
         try:
             normalized = self._normalize_symbol(symbol)
             url = f"{BINANCE_REST_BASE}/klines"
-            params = {
-                "symbol": normalized.upper(),
-                "interval": interval,
-                "limit": min(limit, 1000),
-            }
+            all_klines: List[Dict[str, Any]] = []
+            remaining = limit
+            end_time: int | None = None   # ms; None = latest
 
             async with aiohttp.ClientSession(timeout=self._REST_TIMEOUT) as session:
-                async with session.get(url, params=params) as response:
-                    if response.status == 200:
+                while remaining > 0:
+                    batch_size = min(remaining, 1000)
+                    params: dict = {
+                        "symbol": normalized.upper(),
+                        "interval": interval,
+                        "limit": batch_size,
+                    }
+                    if end_time is not None:
+                        params["endTime"] = end_time - 1  # exclusive
+
+                    async with session.get(url, params=params) as response:
+                        if response.status != 200:
+                            logger.error(f"Klines REST error: {response.status}")
+                            break
                         raw = await response.json()
-                        klines = []
+                        if not raw:
+                            break
+
+                        batch = []
                         for k in raw:
-                            klines.append(
-                                {
-                                    "timestamp": datetime.fromtimestamp(
-                                        k[0] / 1000
-                                    ).isoformat(),
-                                    "open": float(k[1]),
-                                    "high": float(k[2]),
-                                    "low": float(k[3]),
-                                    "close": float(k[4]),
-                                    "volume": float(k[5]),
-                                    "close_time": datetime.fromtimestamp(
-                                        k[6] / 1000
-                                    ).isoformat(),
-                                    "quote_volume": float(k[7]),
-                                    "trades": int(k[8]),
-                                }
-                            )
-                        return klines
-                    else:
-                        logger.error(f"Klines REST error: {response.status}")
-                        return []
+                            batch.append({
+                                "timestamp": datetime.fromtimestamp(k[0] / 1000).isoformat(),
+                                "open": float(k[1]),
+                                "high": float(k[2]),
+                                "low": float(k[3]),
+                                "close": float(k[4]),
+                                "volume": float(k[5]),
+                                "close_time": datetime.fromtimestamp(k[6] / 1000).isoformat(),
+                                "quote_volume": float(k[7]),
+                                "trades": int(k[8]),
+                            })
+
+                        # Prepend (older data comes first)
+                        all_klines = batch + all_klines
+                        remaining -= len(batch)
+
+                        if len(batch) < batch_size:
+                            break  # no more data
+                        # Next page: fetch candles BEFORE the earliest in this batch
+                        end_time = int(raw[0][0])  # open_time ms of first candle
+
+            return all_klines[-limit:]  # trim to exact requested count
         except Exception as e:
             logger.error(f"Failed to fetch historical klines: {e}")
             return []
