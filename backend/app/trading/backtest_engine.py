@@ -13,6 +13,7 @@ import asyncio
 from decimal import Decimal, ROUND_HALF_UP
 
 from app.trading.amd_detector import AMDDetector, AMDSignal, AMDPhase
+from app.services.binance_ws import binance_ws
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -53,6 +54,9 @@ class Position:
     commission: float = 0.0
     status: str = "open"
     reason: str = ""
+    # Signal metadata tracked from entry
+    amd_phase: str = "unknown"
+    signal_confidence: float = 0.0
 
 
 @dataclass
@@ -223,71 +227,154 @@ class BacktestEngine:
             logger.error(f"❌ Backtest failed: {str(e)}")
             raise
 
+    # Binance candles-per-request limit
+    _BINANCE_LIMIT = 1000
+
+    # Candles per timeframe (seconds)
+    _TF_SECONDS: Dict[str, int] = {
+        "1m": 60,
+        "5m": 300,
+        "15m": 900,
+        "30m": 1800,
+        "1h": 3600,
+        "4h": 14400,
+        "1d": 86400,
+    }
+
     async def _fetch_historical_data(
         self, symbol: str, start_date: datetime, end_date: datetime, timeframe: str
     ) -> Optional[pd.DataFrame]:
-        """Fetch historical OHLCV data"""
-        # TODO: Implement real data fetching from exchange
-        # For now, generate synthetic data for demonstration
+        """
+        Fetch real OHLCV data from Binance REST API for the given date range.
 
-        freq_map = {
-            "1m": "1min",
-            "5m": "5min",
-            "15m": "15min",
-            "1h": "1H",
-            "4h": "4H",
-            "1d": "1D",
-        }
+        Binance returns max 1000 candles per request. For longer date ranges
+        we paginate automatically, advancing startTime by 1000 * tf_seconds
+        on each request until end_date is covered.
 
-        freq = freq_map.get(timeframe, "1H")
-        dates = pd.date_range(start=start_date, end=end_date, freq=freq)
+        No synthetic / random data is used here.
+        """
+        tf_seconds = self._TF_SECONDS.get(timeframe, 3600)
+        all_klines: List[Dict[str, Any]] = []
 
-        # Generate realistic crypto price data
-        np.random.seed(42)
-        base_price = 45000 if symbol.startswith("BTC") else 3000
-        returns = np.random.normal(0, 0.02, len(dates))
+        # Binance requires timestamps in ms
+        cursor_ms = int(start_date.timestamp() * 1000)
+        end_ms = int(end_date.timestamp() * 1000)
+        window_ms = self._BINANCE_LIMIT * tf_seconds * 1000
 
-        # Add some trends and volatility clusters
-        trend_changes = np.random.choice([0, 1], size=len(dates), p=[0.98, 0.02])
-        volatility_clusters = np.random.choice(
-            [1, 2, 3], size=len(dates), p=[0.7, 0.2, 0.1]
+        logger.info(
+            f"Fetching Binance klines for {symbol}/{timeframe} "
+            f"from {start_date.date()} to {end_date.date()}"
         )
 
-        prices = [base_price]
-        for i, (ret, trend_change, vol_mult) in enumerate(
-            zip(returns[1:], trend_changes[1:], volatility_clusters[1:])
-        ):
-            if trend_change:
-                ret *= 3  # Stronger moves on trend changes
-            ret *= vol_mult  # Apply volatility clustering
+        page = 0
+        while cursor_ms < end_ms:
+            page += 1
+            raw = await binance_ws.fetch_historical_klines(
+                symbol, timeframe, self._BINANCE_LIMIT
+            )
+            # fetch_historical_klines doesn't support startTime natively in the
+            # current service wrapper, so we use aiohttp directly with full params.
+            raw = await self._fetch_klines_page(symbol, timeframe, cursor_ms, end_ms)
 
-            new_price = prices[-1] * (1 + ret)
-            prices.append(new_price)
+            if not raw:
+                logger.warning(
+                    f"Empty kline page {page} for {symbol}, stopping pagination"
+                )
+                break
 
-        data = []
-        for i, (date, price) in enumerate(zip(dates, prices)):
-            # Generate OHLC from close price
-            volatility = abs(np.random.normal(0, 0.01))
-
-            open_price = price * (1 + np.random.normal(0, 0.005))
-            close_price = price
-            high_price = max(open_price, close_price) * (1 + volatility)
-            low_price = min(open_price, close_price) * (1 - volatility)
-
-            volume = np.random.lognormal(6, 1)  # Log-normal volume distribution
-
-            data.append(
-                {
-                    "timestamp": date,
-                    "open": open_price,
-                    "high": high_price,
-                    "low": low_price,
-                    "close": close_price,
-                    "volume": volume,
-                }
+            all_klines.extend(raw)
+            logger.info(
+                f"  Page {page}: fetched {len(raw)} candles (total {len(all_klines)})"
             )
 
-        return pd.DataFrame(data)
+            # Advance cursor past the last received candle
+            last_ts_ms = int(pd.Timestamp(raw[-1]["timestamp"]).timestamp() * 1000)
+            cursor_ms = last_ts_ms + tf_seconds * 1000
+
+            # Avoid hammering the API
+            await asyncio.sleep(0.1)
+
+            if len(raw) < self._BINANCE_LIMIT:
+                # Received fewer than requested — we've reached the end
+                break
+
+        if not all_klines:
+            logger.error(f"No kline data fetched for {symbol}/{timeframe}")
+            return None
+
+        df = pd.DataFrame(all_klines)
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        for col in ["open", "high", "low", "close", "volume"]:
+            df[col] = df[col].astype(float)
+
+        # Filter to exact requested range and deduplicate
+        mask = (df["timestamp"] >= pd.Timestamp(start_date)) & (
+            df["timestamp"] <= pd.Timestamp(end_date)
+        )
+        df = df[mask].copy()
+        df = df.drop_duplicates(subset="timestamp")  # type: ignore[call-overload]
+        df = df.sort_values("timestamp").reset_index(drop=True)
+
+        logger.info(
+            f"Fetched {len(df)} candles for {symbol}/{timeframe} "
+            f"({start_date.date()} → {end_date.date()})"
+        )
+        return df
+
+    async def _fetch_klines_page(
+        self,
+        symbol: str,
+        interval: str,
+        start_ms: int,
+        end_ms: int,
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetch a single page of klines from Binance REST with startTime + endTime.
+        Uses aiohttp directly to pass time range parameters.
+        """
+        import aiohttp
+
+        url = "https://api.binance.com/api/v3/klines"
+        params = {
+            "symbol": symbol.replace("/", "").upper(),
+            "interval": interval,
+            "startTime": start_ms,
+            "endTime": min(
+                end_ms,
+                start_ms
+                + self._BINANCE_LIMIT * self._TF_SECONDS.get(interval, 3600) * 1000,
+            ),
+            "limit": self._BINANCE_LIMIT,
+        }
+        timeout = aiohttp.ClientTimeout(total=30, connect=10)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, params=params) as resp:
+                    if resp.status != 200:
+                        logger.error(f"Binance klines error: HTTP {resp.status}")
+                        return []
+                    raw = await resp.json()
+                    return [
+                        {
+                            "timestamp": datetime.fromtimestamp(
+                                k[0] / 1000
+                            ).isoformat(),
+                            "open": float(k[1]),
+                            "high": float(k[2]),
+                            "low": float(k[3]),
+                            "close": float(k[4]),
+                            "volume": float(k[5]),
+                            "close_time": datetime.fromtimestamp(
+                                k[6] / 1000
+                            ).isoformat(),
+                            "quote_volume": float(k[7]),
+                            "trades": int(k[8]),
+                        }
+                        for k in raw
+                    ]
+        except Exception as e:
+            logger.error(f"Error fetching klines page: {e}")
+            return []
 
     async def _analyze_for_signals(
         self, symbol: str, timeframe: str, data: pd.DataFrame
@@ -351,7 +438,7 @@ class BacktestEngine:
             if required_capital > self.available_capital:
                 return
 
-            # Create position
+            # Create position — track AMD phase and confidence from signal
             position_id = f"{signal.symbol}_{current_time.strftime('%Y%m%d_%H%M%S')}"
             position = Position(
                 id=position_id,
@@ -363,6 +450,8 @@ class BacktestEngine:
                 stop_loss=signal.stop_loss,
                 take_profit=signal.take_profit,
                 commission=commission,
+                amd_phase=signal.phase.value,
+                signal_confidence=signal.confidence,
             )
 
             # Update portfolio
@@ -468,8 +557,8 @@ class BacktestEngine:
                 commission=total_commission,
                 duration=exit_time - position.entry_time,
                 reason=reason,
-                amd_phase="unknown",  # TODO: Track this
-                confidence=0.7,  # TODO: Track this from signal
+                amd_phase=position.amd_phase,
+                confidence=position.signal_confidence,
             )
 
             self.trades.append(trade)
@@ -579,7 +668,7 @@ class BacktestEngine:
         )
 
         # Risk metrics
-        metrics.max_drawdown = self.max_drawdown
+        metrics.max_drawdown = float(self.max_drawdown)
 
         # Calculate Sharpe ratio
         if len(self.equity_curve) > 1:
@@ -589,25 +678,25 @@ class BacktestEngine:
                 curr_equity = self.equity_curve[i]["equity"]
                 returns.append((curr_equity - prev_equity) / prev_equity)
 
-            if len(returns) > 0:
-                avg_return = np.mean(returns)
-                std_return = np.std(returns)
-                metrics.sharpe_ratio = avg_return / std_return if std_return > 0 else 0
+            if returns:
+                avg_return = float(np.mean(returns))
+                std_return = float(np.std(returns))
+                metrics.sharpe_ratio = (
+                    avg_return / std_return if std_return > 0 else 0.0
+                )
 
         # Trade statistics
         if winning_trades:
             metrics.largest_win = max(t.pnl for t in winning_trades)
-            metrics.avg_win = np.mean([t.pnl for t in winning_trades])
+            metrics.avg_win = float(np.mean([t.pnl for t in winning_trades]))
 
         if losing_trades:
             metrics.largest_loss = min(t.pnl for t in losing_trades)
-            metrics.avg_loss = np.mean([t.pnl for t in losing_trades])
+            metrics.avg_loss = float(np.mean([t.pnl for t in losing_trades]))
 
         # Average trade duration
-        durations = [
-            t.duration.total_seconds() / 3600 for t in self.trades
-        ]  # Convert to hours
-        metrics.avg_trade_duration = timedelta(hours=np.mean(durations))
+        durations = [t.duration.total_seconds() / 3600 for t in self.trades]
+        metrics.avg_trade_duration = timedelta(hours=float(np.mean(durations)))
 
         return metrics
 

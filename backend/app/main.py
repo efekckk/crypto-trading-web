@@ -168,6 +168,12 @@ async def startup_event():
         await binance_ws.start()
         logger.info("Binance WebSocket price streaming started")
 
+        # Wire Binance → WebSocketManager bridge
+        # Every bookTicker / ticker / kline update will now be forwarded
+        # to subscribed frontend clients automatically.
+        websocket_manager.register_binance_bridge(binance_ws, amd_detector)
+        logger.info("Binance ↔ WebSocketManager bridge registered")
+
         # Initialize exchange connections (optional, needs API keys)
         try:
             await exchange_manager.initialize()

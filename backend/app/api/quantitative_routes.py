@@ -35,6 +35,7 @@ from app.trading.transformer_models import (
     create_default_transformer_config,
     create_multi_horizon_ensemble,
 )
+from app.services.binance_ws import binance_ws
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -97,8 +98,10 @@ stat_arb_engine = StatisticalArbitrageEngine()
 signal_processor = AdvancedSignalProcessor()
 pairs_trader = DynamicPairsTrader()
 
-# Store transformer models
+# Store transformer models — protected by lock to prevent race conditions
+# on concurrent requests that would create the same model simultaneously
 transformer_models: Dict[str, Any] = {}
+_transformer_models_lock = asyncio.Lock()
 
 
 @router.post("/orderflow/analyze")
@@ -109,20 +112,24 @@ async def analyze_order_flow(request: OrderFlowAnalysisRequest):
     try:
         logger.info(f"🔬 Analyzing order flow for {request.symbol}")
 
-        # TODO: Get real orderbook data from exchange
-        # For demo, create synthetic orderbook
-        mock_orderbook = {
+        # Fetch real order book from Binance REST API
+        live_ob = await binance_ws.fetch_orderbook_snapshot(
+            request.symbol, request.depth
+        )
+        if live_ob is None:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Order book data unavailable for {request.symbol}",
+            )
+
+        real_orderbook = {
             "symbol": request.symbol,
-            "bids": [
-                [45000 - i, np.random.uniform(0.1, 2.0)] for i in range(request.depth)
-            ],
-            "asks": [
-                [45001 + i, np.random.uniform(0.1, 2.0)] for i in range(request.depth)
-            ],
+            "bids": live_ob.bids[: request.depth],
+            "asks": live_ob.asks[: request.depth],
         }
 
         # Create orderbook snapshot
-        snapshot = create_orderbook_snapshot(mock_orderbook)
+        snapshot = create_orderbook_snapshot(real_orderbook)
 
         # Analyze order flow
         metrics = microstructure_analyzer.analyze_order_flow(snapshot)
@@ -165,36 +172,44 @@ async def test_cointegration(request: CointegrationTestRequest):
             f"📊 Testing cointegration: {request.symbol_a} vs {request.symbol_b}"
         )
 
-        # TODO: Get real price data
-        # For demo, generate synthetic correlated price series
-        np.random.seed(42)
-        dates = pd.date_range(
-            end=datetime.now(), periods=request.lookback_days, freq="D"
+        # Fetch real daily close prices from Binance for both symbols
+        limit = min(request.lookback_days, 500)
+        raw_a = await binance_ws.fetch_historical_klines(request.symbol_a, "1d", limit)
+        raw_b = await binance_ws.fetch_historical_klines(request.symbol_b, "1d", limit)
+
+        if not raw_a or not raw_b:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Price data unavailable for {request.symbol_a} or {request.symbol_b}",
+            )
+
+        # Align on common timestamps
+        df_a = pd.DataFrame(raw_a)[["timestamp", "close"]]
+        df_b = pd.DataFrame(raw_b)[["timestamp", "close"]]
+        df_a.columns = pd.Index(["timestamp", request.symbol_a])
+        df_b.columns = pd.Index(["timestamp", request.symbol_b])
+        df_a["timestamp"] = pd.to_datetime(df_a["timestamp"])
+        df_b["timestamp"] = pd.to_datetime(df_b["timestamp"])
+
+        merged = pd.merge(df_a, df_b, on="timestamp", how="inner").sort_values(
+            "timestamp"
         )
-
-        # Generate cointegrated prices
-        base_price_a = 45000
-        base_price_b = 3000
-
-        # Common trend
-        trend = np.cumsum(np.random.normal(0, 0.01, len(dates)))
-
-        # Individual noise
-        noise_a = np.random.normal(0, 0.02, len(dates))
-        noise_b = np.random.normal(0, 0.02, len(dates))
+        if len(merged) < 10:
+            raise HTTPException(
+                status_code=422,
+                detail="Insufficient overlapping data to test cointegration",
+            )
 
         prices_a = pd.Series(
-            base_price_a * np.exp(0.8 * trend + noise_a),
-            index=dates,
+            merged[request.symbol_a].astype(float).values,
             name=request.symbol_a,
         )
         prices_b = pd.Series(
-            base_price_b * np.exp(0.7 * trend + noise_b),
-            index=dates,
+            merged[request.symbol_b].astype(float).values,
             name=request.symbol_b,
         )
 
-        # Test cointegration
+        # Test cointegration on real data
         coint_result = stat_arb_engine.engle_granger_cointegration(prices_a, prices_b)
 
         return {
@@ -300,22 +315,25 @@ async def process_signal(request: SignalProcessingRequest):
     try:
         logger.info(f"🔬 Processing signal for {request.symbol} using {request.method}")
 
-        # TODO: Get real price data
-        # For demo, generate noisy price series
-        np.random.seed(42)
-        n_points = 1000
-        t = np.linspace(0, 10, n_points)
+        # Fetch real 1-minute OHLCV from Binance
+        raw_klines = await binance_ws.fetch_historical_klines(
+            request.symbol, "1m", 1000
+        )
+        if not raw_klines:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Price data unavailable for {request.symbol}",
+            )
 
-        # Clean signal (trend + cycles)
-        clean_signal = 45000 + 1000 * np.sin(0.5 * t) + 500 * np.sin(2 * t) + 100 * t
+        kline_df = pd.DataFrame(raw_klines)
+        kline_df["timestamp"] = pd.to_datetime(kline_df["timestamp"])
+        kline_df = kline_df.sort_values("timestamp").reset_index(drop=True)
 
-        # Add noise
-        noise = np.random.normal(0, 200, n_points)
-        noisy_signal = clean_signal + noise
-
-        # Create price series
-        dates = pd.date_range(end=datetime.now(), periods=n_points, freq="1min")
-        prices = pd.Series(noisy_signal, index=dates, name=request.symbol)
+        prices = pd.Series(
+            kline_df["close"].astype(float).values,
+            index=kline_df["timestamp"],
+            name=request.symbol,
+        )
 
         # Process signal
         cleaned_prices, metrics = process_price_series(prices, request.method)
@@ -365,40 +383,32 @@ async def transformer_predict(request: TransformerPredictionRequest):
 
         model_key = f"{request.symbol}_{request.use_ensemble}"
 
-        # Get or create model
-        if model_key not in transformer_models:
-            if request.use_ensemble:
-                transformer_models[model_key] = create_multi_horizon_ensemble()
-            else:
-                config = create_default_transformer_config()
-                config.prediction_horizon = request.prediction_horizon
-                transformer_models[model_key] = PriceTransformerModel(config)
+        # Thread-safe model creation — prevents duplicate instantiation
+        # on concurrent requests for the same symbol
+        async with _transformer_models_lock:
+            if model_key not in transformer_models:
+                if request.use_ensemble:
+                    transformer_models[model_key] = create_multi_horizon_ensemble()
+                else:
+                    config = create_default_transformer_config()
+                    config.prediction_horizon = request.prediction_horizon
+                    transformer_models[model_key] = PriceTransformerModel(config)
 
         model = transformer_models[model_key]
 
-        # TODO: Get real OHLCV data
-        # For demo, generate synthetic data
-        np.random.seed(42)
-        dates = pd.date_range(end=datetime.now(), periods=200, freq="1h")
+        # Fetch real 1h OHLCV from Binance
+        raw_klines = await binance_ws.fetch_historical_klines(request.symbol, "1h", 200)
+        if not raw_klines:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Price data unavailable for {request.symbol}",
+            )
 
-        # Generate realistic OHLCV data
-        base_price = 45000
-        returns = np.random.normal(0.0002, 0.02, len(dates))  # Small positive drift
-        prices = [base_price]
-
-        for ret in returns[1:]:
-            prices.append(prices[-1] * (1 + ret))
-
-        ohlcv_data = pd.DataFrame(
-            {
-                "timestamp": dates,
-                "open": prices,
-                "high": [p * (1 + abs(np.random.normal(0, 0.005))) for p in prices],
-                "low": [p * (1 - abs(np.random.normal(0, 0.005))) for p in prices],
-                "close": prices,
-                "volume": np.random.lognormal(10, 1, len(dates)),
-            }
-        )
+        ohlcv_data = pd.DataFrame(raw_klines)
+        ohlcv_data["timestamp"] = pd.to_datetime(ohlcv_data["timestamp"])
+        for col in ["open", "high", "low", "close", "volume"]:
+            ohlcv_data[col] = ohlcv_data[col].astype(float)
+        ohlcv_data = ohlcv_data.sort_values("timestamp").reset_index(drop=True)
 
         # Make predictions
         result = model.predict(ohlcv_data)
@@ -469,8 +479,40 @@ async def optimize_market_making(request: MarketMakingRequest):
         # Set inventory limits
         market_maker.max_inventory = request.inventory_limit
 
-        # TODO: Get real market data
-        current_price = 45000  # Mock current price
+        # Fetch real price from Binance
+        ticker = binance_ws.get_ticker(request.symbol)
+        if ticker is None:
+            # Fall back to REST snapshot
+            raw_klines = await binance_ws.fetch_historical_klines(
+                request.symbol, "1m", 2
+            )
+            if not raw_klines:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Price data unavailable for {request.symbol}",
+                )
+            current_price = float(raw_klines[-1]["close"])
+        else:
+            current_price = float(ticker.price)
+
+        # Estimate real volatility from last 60 1-minute candles
+        vol_klines = await binance_ws.fetch_historical_klines(request.symbol, "1m", 60)
+        if vol_klines and len(vol_klines) >= 10:
+            closes = np.array([float(k["close"]) for k in vol_klines])
+            log_returns = np.diff(np.log(closes))
+            sigma = float(np.std(log_returns)) * np.sqrt(60)  # annualise to 1h
+        else:
+            sigma = 0.02  # safe fallback
+
+        # Re-create market maker with real volatility estimate
+        market_maker = AvellanedaStoimarketMaker(
+            gamma=request.risk_aversion,
+            k=1.5,
+            sigma=sigma,
+            T=1.0,
+            tick_size=0.01,
+        )
+        market_maker.max_inventory = request.inventory_limit
 
         # Calculate optimal quotes
         optimal_bid, optimal_ask = market_maker.calculate_optimal_quotes(current_price)
@@ -522,7 +564,7 @@ async def optimize_market_making(request: MarketMakingRequest):
                 "risk_parameters": {
                     "risk_aversion": request.risk_aversion,
                     "inventory_limit": request.inventory_limit,
-                    "volatility_estimate": 0.02,
+                    "volatility_estimate": round(sigma, 6),
                     "temporary_impact": 1.5,
                 },
             },

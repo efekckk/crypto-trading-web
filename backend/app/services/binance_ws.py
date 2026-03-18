@@ -18,7 +18,7 @@ Available streams (no auth):
 import asyncio
 import json
 import time
-from typing import Dict, List, Set, Optional, Any, Callable
+from typing import Dict, List, Set, Optional, Any, Callable, Union
 from datetime import datetime
 from dataclasses import dataclass, field
 import websockets
@@ -52,6 +52,22 @@ class LiveTicker:
     low_24h: float
     open_24h: float
     trades_count: int
+    timestamp: datetime
+
+
+@dataclass
+class LiveBestPrice:
+    """
+    Lowest-latency price snapshot from @bookTicker stream (~1-2ms).
+    mid_price = (best_bid + best_ask) / 2
+    """
+
+    symbol: str
+    bid: float  # best bid price
+    ask: float  # best ask price
+    mid: float  # (bid + ask) / 2
+    bid_qty: float
+    ask_qty: float
     timestamp: datetime
 
 
@@ -113,14 +129,20 @@ class BinanceWebSocketService:
         self.running = False
         self._ws_connection = None
         self._reconnect_attempts = 0
-        self._max_reconnect_attempts = 50
-        self._reconnect_delay = 1.0  # seconds, will increase exponentially
+        self._max_reconnect_attempts = 10  # circuit breaker: stop after 10 fails
+        self._reconnect_delay = 1.0  # seconds, increases exponentially
+        self._circuit_open = False  # True = stop reconnecting permanently
+        self._consecutive_failures = 0
+        self._circuit_breaker_threshold = 10  # open circuit after N consecutive fails
 
         # Data caches
         self.tickers: Dict[str, LiveTicker] = {}
         self.recent_trades: Dict[str, List[LiveTrade]] = {}
         self.klines: Dict[str, Dict[str, LiveKline]] = {}  # symbol -> {interval: kline}
         self.orderbooks: Dict[str, LiveOrderBook] = {}
+
+        # Lowest-latency price cache — updated by @bookTicker (~1-2ms)
+        self.best_prices: Dict[str, LiveBestPrice] = {}
 
         # Subscribed symbols and streams
         self.subscribed_symbols: Set[str] = set()
@@ -131,6 +153,7 @@ class BinanceWebSocketService:
         self._trade_callbacks: List[Callable] = []
         self._kline_callbacks: List[Callable] = []
         self._orderbook_callbacks: List[Callable] = []
+        self._best_price_callbacks: List[Callable] = []
 
         # Default symbols to track
         self.default_symbols = [
@@ -203,7 +226,11 @@ class BinanceWebSocketService:
         return self.tickers.copy()
 
     def get_price(self, symbol: str) -> Optional[float]:
-        """Get current price for a symbol"""
+        """
+        Get current price for a symbol.
+        Returns last executed trade price from @ticker stream.
+        For lowest-latency mid price use get_mid_price() instead.
+        """
         ticker = self.get_ticker(symbol)
         return ticker.price if ticker else None
 
@@ -222,6 +249,30 @@ class BinanceWebSocketService:
         """Get current kline for a symbol and interval"""
         normalized = self._normalize_symbol(symbol)
         return self.klines.get(normalized, {}).get(interval)
+
+    def get_best_price(self, symbol: str) -> Optional[LiveBestPrice]:
+        """
+        Return the lowest-latency price snapshot for a symbol.
+        Updated by @bookTicker stream (~1-2ms latency).
+        Returns None if the stream hasn't received data yet.
+        """
+        return self.best_prices.get(self._normalize_symbol(symbol))
+
+    def get_mid_price(self, symbol: str) -> Optional[float]:
+        """
+        Return (best_bid + best_ask) / 2 — lowest latency price available.
+        Falls back to last trade price from ticker if bookTicker not yet populated.
+        """
+        bp = self.best_prices.get(self._normalize_symbol(symbol))
+        if bp:
+            return bp.mid
+        # fallback: last ticker price
+        t = self.tickers.get(self._normalize_symbol(symbol))
+        return t.price if t else None
+
+    def on_best_price_update(self, callback: Callable):
+        """Register callback for lowest-latency bookTicker updates."""
+        self._best_price_callbacks.append(callback)
 
     def on_ticker_update(self, callback: Callable):
         """Register callback for ticker updates"""
@@ -267,6 +318,7 @@ class BinanceWebSocketService:
 
         return {
             "running": self.running,
+            "circuit_open": self._circuit_open,
             "subscribed_symbols": len(self.subscribed_symbols),
             "symbols": list(self.subscribed_symbols),
             "cached_tickers": len(self.tickers),
@@ -275,17 +327,21 @@ class BinanceWebSocketService:
             if self._last_message_time
             else None,
             "reconnect_attempts": self._reconnect_attempts,
+            "consecutive_failures": self._consecutive_failures,
             "uptime_seconds": uptime,
             "active_streams": list(self.active_streams),
         }
 
     # ─── REST API (Initial Data Fetch) ───────────────────────────
 
+    # ── Shared REST timeout (30s total, 10s connect) ──────────────
+    _REST_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=10)
+
     async def _fetch_initial_tickers(self):
         """Fetch initial ticker data via REST API (no auth required)"""
         try:
             url = f"{BINANCE_REST_BASE}/ticker/24hr"
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=self._REST_TIMEOUT) as session:
                 async with session.get(url) as response:
                     if response.status == 200:
                         data = await response.json()
@@ -335,7 +391,7 @@ class BinanceWebSocketService:
                 "limit": min(limit, 1000),
             }
 
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=self._REST_TIMEOUT) as session:
                 async with session.get(url, params=params) as response:
                     if response.status == 200:
                         raw = await response.json()
@@ -375,7 +431,7 @@ class BinanceWebSocketService:
             url = f"{BINANCE_REST_BASE}/depth"
             params = {"symbol": normalized.upper(), "limit": min(limit, 5000)}
 
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=self._REST_TIMEOUT) as session:
                 async with session.get(url, params=params) as response:
                     if response.status == 200:
                         data = await response.json()
@@ -419,7 +475,7 @@ class BinanceWebSocketService:
                     ping_interval=20,
                     ping_timeout=10,
                     close_timeout=5,
-                    max_size=10 * 1024 * 1024,  # 10MB max message
+                    max_size=1 * 1024 * 1024,  # 1MB — Binance messages are <10KB
                 ) as ws:
                     self._ws_connection = ws
                     self._reconnect_attempts = 0
@@ -436,10 +492,26 @@ class BinanceWebSocketService:
 
             except ConnectionClosed as e:
                 logger.warning(f"WebSocket connection closed: {e}")
+                self._consecutive_failures += 1
             except Exception as e:
                 logger.error(f"WebSocket error: {e}")
+                self._consecutive_failures += 1
+            else:
+                # Clean exit (running=False) — don't reconnect
+                self._consecutive_failures = 0
 
-            # Reconnection logic
+            # ── Circuit breaker ───────────────────────────────────
+            if self._consecutive_failures >= self._circuit_breaker_threshold:
+                logger.error(
+                    f"Circuit breaker opened after {self._consecutive_failures} "
+                    "consecutive failures — WebSocket service halted. "
+                    "Restart the service manually."
+                )
+                self._circuit_open = True
+                self.running = False
+                break
+
+            # ── Reconnection logic ────────────────────────────────
             if self.running:
                 self._reconnect_attempts += 1
                 if self._reconnect_attempts > self._max_reconnect_attempts:
@@ -451,18 +523,26 @@ class BinanceWebSocketService:
                     self._reconnect_delay * (2 ** min(self._reconnect_attempts, 6)), 60
                 )
                 logger.info(
-                    f"Reconnecting in {delay:.1f}s (attempt {self._reconnect_attempts})"
+                    f"Reconnecting in {delay:.1f}s "
+                    f"(attempt {self._reconnect_attempts}/{self._max_reconnect_attempts})"
                 )
                 await asyncio.sleep(delay)
 
     def _build_stream_list(self) -> List[str]:
-        """Build list of WebSocket stream names"""
+        """Build list of WebSocket stream names.
+
+        Stream latency (approximate):
+          @bookTicker  ~1-2ms  — best bid/ask, lowest latency
+          @aggTrade    ~2-5ms  — aggregated trades (last executed price)
+          @ticker      ~100ms  — 24h rolling stats
+          @kline_1m    ~1s     — 1-minute candles
+        """
         streams = []
         for symbol in self.subscribed_symbols:
-            streams.append(f"{symbol}@ticker")  # 24h ticker
-            streams.append(f"{symbol}@trade")  # Real-time trades
+            streams.append(f"{symbol}@bookTicker")  # LOWEST latency: best bid/ask
+            streams.append(f"{symbol}@aggTrade")  # Last executed price
+            streams.append(f"{symbol}@ticker")  # 24h rolling ticker
             streams.append(f"{symbol}@kline_1m")  # 1-minute klines
-            streams.append(f"{symbol}@bookTicker")  # Best bid/ask
         return streams
 
     async def _restart_stream(self):
@@ -473,7 +553,7 @@ class BinanceWebSocketService:
 
     # ─── Message Handlers ────────────────────────────────────────
 
-    async def _handle_ws_message(self, raw_message: str):
+    async def _handle_ws_message(self, raw_message: Union[str, bytes]):
         """Route incoming WebSocket messages to appropriate handlers"""
         try:
             data = json.loads(raw_message)
@@ -484,14 +564,15 @@ class BinanceWebSocketService:
             stream = data.get("stream", "")
             payload = data.get("data", data)
 
-            if "@ticker" in stream:
+            if "@bookTicker" in stream:
+                # Lowest latency — handle first
+                await self._handle_book_ticker(payload)
+            elif "@aggTrade" in stream:
+                await self._handle_agg_trade(payload)
+            elif "@ticker" in stream:
                 await self._handle_ticker(payload)
-            elif "@trade" in stream:
-                await self._handle_trade(payload)
             elif "@kline" in stream:
                 await self._handle_kline(payload)
-            elif "@bookTicker" in stream:
-                await self._handle_book_ticker(payload)
 
         except json.JSONDecodeError:
             logger.error("Failed to parse WebSocket message")
@@ -599,17 +680,97 @@ class BinanceWebSocketService:
             logger.error(f"Error parsing kline data: {e}")
 
     async def _handle_book_ticker(self, data: Dict):
-        """Handle best bid/ask stream data"""
+        """
+        Handle @bookTicker stream — lowest latency price source (~1-2ms).
+        Fields: s=symbol, b=best_bid_price, B=best_bid_qty, a=best_ask_price, A=best_ask_qty
+        """
         try:
             symbol = data["s"].lower()
+            bid = float(data["b"])
+            ask = float(data["a"])
+            bid_qty = float(data["B"])
+            ask_qty = float(data["A"])
+            mid = (bid + ask) / 2.0
+            now = datetime.now()
 
-            # Update ticker bid/ask if ticker exists
+            bp = LiveBestPrice(
+                symbol=symbol,
+                bid=bid,
+                ask=ask,
+                mid=mid,
+                bid_qty=bid_qty,
+                ask_qty=ask_qty,
+                timestamp=now,
+            )
+            self.best_prices[symbol] = bp
+
+            # Sync bid/ask on the ticker — but do NOT override .price (last trade price)
+            # .price is set exclusively by @ticker stream (last executed trade)
+            # .mid_price is maintained here via best_prices cache
             if symbol in self.tickers:
-                self.tickers[symbol].bid_price = float(data["b"])
-                self.tickers[symbol].ask_price = float(data["a"])
+                self.tickers[symbol].bid_price = bid
+                self.tickers[symbol].ask_price = ask
+
+            # Notify callbacks
+            for callback in self._best_price_callbacks:
+                try:
+                    await callback(bp)
+                except Exception as e:
+                    logger.error(f"Best price callback error: {e}")
 
         except (KeyError, ValueError) as e:
-            logger.error(f"Error parsing book ticker data: {e}")
+            logger.error(f"Error parsing bookTicker data: {e}")
+
+    async def _handle_agg_trade(self, data: Dict):
+        """
+        Handle @aggTrade stream — aggregated trades (~2-5ms latency).
+        Provides last executed price with lower noise than individual trades.
+        Fields: s=symbol, p=price, q=qty, T=trade_time, m=is_buyer_maker
+        """
+        try:
+            symbol = data["s"].lower()
+            price = float(data["p"])
+            now = datetime.now()
+
+            # Update best_price last_trade if bookTicker hasn't fired yet
+            if symbol not in self.best_prices:
+                self.best_prices[symbol] = LiveBestPrice(
+                    symbol=symbol,
+                    bid=price,
+                    ask=price,
+                    mid=price,
+                    bid_qty=0.0,
+                    ask_qty=0.0,
+                    timestamp=now,
+                )
+
+            # Update ticker price with last trade
+            if symbol in self.tickers:
+                self.tickers[symbol].price = price
+
+            # Store as a trade record too
+            trade = LiveTrade(
+                symbol=symbol,
+                price=price,
+                quantity=float(data["q"]),
+                is_buyer_maker=bool(data["m"]),
+                trade_id=int(data["a"]),  # aggTrade ID
+                timestamp=datetime.fromtimestamp(data["T"] / 1000),
+            )
+            if symbol not in self.recent_trades:
+                self.recent_trades[symbol] = []
+            self.recent_trades[symbol].append(trade)
+            if len(self.recent_trades[symbol]) > 200:
+                self.recent_trades[symbol] = self.recent_trades[symbol][-200:]
+
+            for callback in self._trade_callbacks:
+                try:
+                    await callback(trade)
+                except Exception as e:
+                    logger.error(f"Trade callback error: {e}")
+
+        except (KeyError, ValueError) as e:
+            logger.error(f"Error parsing aggTrade data: {e}")
 
     # ─── Utility ─────────────────────────────────────────────────
 

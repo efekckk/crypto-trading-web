@@ -34,7 +34,7 @@ Signal Pipeline:
 
 import numpy as np
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
@@ -158,15 +158,25 @@ def calc_ema(prices: List[float], period: int) -> float:
 
 
 def calc_rsi(prices: List[float], period: int = 14) -> float:
-    """Calculate RSI"""
+    """Calculate RSI using Wilder's smoothing (standard method)"""
     if len(prices) < period + 1:
         return 50.0
     deltas = [prices[i] - prices[i - 1] for i in range(1, len(prices))]
-    recent = deltas[-period:]
-    gains = [d for d in recent if d > 0]
-    losses = [-d for d in recent if d < 0]
-    avg_gain = sum(gains) / period if gains else 0.0001
-    avg_loss = sum(losses) / period if losses else 0.0001
+
+    # Initial average gain/loss over first `period` deltas
+    first = deltas[:period]
+    avg_gain = sum(d for d in first if d > 0) / period
+    avg_loss = sum(-d for d in first if d < 0) / period
+
+    # Wilder's smoothing for remaining deltas
+    for d in deltas[period:]:
+        gain = d if d > 0 else 0.0
+        loss = -d if d < 0 else 0.0
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+
+    if avg_loss == 0:
+        return 100.0
     rs = avg_gain / avg_loss
     return 100 - (100 / (1 + rs))
 
@@ -187,20 +197,37 @@ def calc_atr(candles: List[OHLCV], period: int = 14) -> float:
 
 
 def calc_macd(prices: List[float]) -> Tuple[float, float, float]:
-    """Calculate MACD line, signal, histogram"""
-    ema12 = calc_ema(prices, 12)
-    ema26 = calc_ema(prices, 26)
-    macd_line = ema12 - ema26
-    # Simplified signal line
-    if len(prices) >= 35:
-        macd_values = []
-        for i in range(26, len(prices)):
-            e12 = calc_ema(prices[: i + 1], 12)
-            e26 = calc_ema(prices[: i + 1], 26)
-            macd_values.append(e12 - e26)
-        signal = calc_ema(macd_values, 9)
-    else:
+    """Calculate MACD line, signal line (EMA of MACD), and histogram.
+    Uses proper incremental EMA to avoid O(n²) recomputation."""
+    if len(prices) < 26:
+        return 0.0, 0.0, 0.0
+
+    mult12 = 2 / (12 + 1)
+    mult26 = 2 / (26 + 1)
+    mult9 = 2 / (9 + 1)
+
+    # Seed EMAs with SMA of first window
+    ema12 = sum(prices[:12]) / 12
+    ema26 = sum(prices[:26]) / 26
+
+    # Walk forward, build MACD line values (index 25 onward)
+    macd_values: List[float] = []
+    for i, p in enumerate(prices):
+        ema12 = (p - ema12) * mult12 + ema12
+        if i >= 25:
+            ema26 = (p - ema26) * mult26 + ema26
+            macd_values.append(ema12 - ema26)
+
+    macd_line = macd_values[-1]
+
+    # Build signal line (9-period EMA of MACD values)
+    if len(macd_values) < 9:
         signal = macd_line * 0.9
+    else:
+        signal = sum(macd_values[:9]) / 9
+        for mv in macd_values[9:]:
+            signal = (mv - signal) * mult9 + signal
+
     histogram = macd_line - signal
     return macd_line, signal, histogram
 
@@ -380,14 +407,15 @@ class SignalEngine:
             notes.append("CAUTION: Meme coin - high manipulation risk")
 
         self._signal_counter += 1
+        _now_utc = datetime.now(timezone.utc)
         signal_id = (
-            f"SIG-{datetime.now().strftime('%Y%m%d%H%M%S')}-{self._signal_counter:04d}"
+            f"SIG-{_now_utc.strftime('%Y%m%d%H%M%S')}-{self._signal_counter:04d}"
         )
 
         return TradeSignal(
             signal_id=signal_id,
             symbol=symbol,
-            timestamp=datetime.now(),
+            timestamp=_now_utc,
             direction=direction,
             source=SignalSource.AGGREGATED,
             strength=strength,
@@ -556,83 +584,159 @@ class SignalEngine:
     def _analyze_amd(
         self, candles: List[OHLCV], closes: List[float], atr: float
     ) -> SourceSignal:
-        """AMD / Smart Money Concepts analysis"""
+        """AMD / Smart Money Concepts analysis — enhanced version.
+
+        Detects:
+        - Order Blocks (last bearish candle before bullish impulse / vice versa)
+        - Fair Value Gaps (imbalance between 3 consecutive candles)
+        - Liquidity sweeps (stop hunt below/above recent structure)
+        - Market structure: Higher Highs/Lower Lows
+        - Range contraction (accumulation/distribution phase)
+        """
         if len(candles) < 30:
             return SourceSignal(SignalSource.AMD_SMC, SignalDirection.NEUTRAL, 0, 0.3)
 
         current = closes[-1]
         score = 0.0
         confidence = 0.4
+        meta: Dict = {}
 
-        # Phase detection: look for consolidation then breakout pattern
-        # Consolidation = low ATR relative to recent history
+        # ── ICT Killzone filter (UTC) ────────────────────────────
+        # London KZ: 07:00–10:00 UTC | NY KZ: 12:00–15:00 UTC
+        # Outside Killzones AMD signals are structurally weaker — penalise.
+        utc_hour = datetime.now(timezone.utc).hour
+        in_london_kz = 7 <= utc_hour < 10
+        in_ny_kz = 12 <= utc_hour < 15
+        in_killzone = in_london_kz or in_ny_kz
+
+        if not in_killzone:
+            # Asia session or off-hours: range contraction is useful info
+            # but manipulation + distribution haven't fired yet — reduce weight
+            score *= 0.50
+            confidence *= 0.80
+            meta["killzone"] = "outside"
+        else:
+            meta["killzone"] = "london" if in_london_kz else "new_york"
+
+        # ── Range contraction (AMD phase detection) ──────────────
         recent_ranges = [(c.high - c.low) for c in candles[-10:]]
         older_ranges = [(c.high - c.low) for c in candles[-30:-10]]
-        avg_recent_range = sum(recent_ranges) / len(recent_ranges)
-        avg_older_range = (
-            sum(older_ranges) / len(older_ranges) if older_ranges else avg_recent_range
+        avg_recent = sum(recent_ranges) / len(recent_ranges)
+        avg_older = (
+            sum(older_ranges) / len(older_ranges) if older_ranges else avg_recent
         )
+        range_contraction = avg_recent / avg_older if avg_older > 0 else 1.0
+        meta["range_contraction"] = round(range_contraction, 2)
 
-        # Accumulation: decreasing range (consolidation)
-        range_contraction = (
-            avg_recent_range / avg_older_range if avg_older_range > 0 else 1
-        )
+        in_consolidation = range_contraction < 0.75
+        if in_consolidation:
+            confidence += 0.08
 
-        # Order block detection (simplified): look for strong reversal candles
-        bullish_ob = False
-        bearish_ob = False
-        for i in range(-5, -1):
-            if i + 1 < 0 and abs(i) <= len(candles):
-                c = candles[i]
-                c_next = candles[i + 1]
-                body = abs(c.close - c.open)
-                wick = c.high - c.low
-                if wick > 0 and body / wick > 0.6:
-                    if c.close > c.open and c_next.close > c.high:
-                        bullish_ob = True
-                    elif c.close < c.open and c_next.close < c.low:
-                        bearish_ob = True
+        # ── Order Block detection ─────────────────────────────────
+        # Bullish OB: last bearish candle before a strong bullish impulse (3-bar look-back window)
+        # Bearish OB: last bullish candle before a strong bearish impulse
+        bullish_ob_count = 0
+        bearish_ob_count = 0
+        lookback = min(len(candles) - 2, 15)
+        for i in range(1, lookback):
+            prev = candles[-(i + 1)]
+            curr = candles[-i]
+            # Strong impulse = body > 0.6 * (high - low) AND body > 1.5 * ATR
+            curr_body = abs(curr.close - curr.open)
+            curr_range = curr.high - curr.low
+            is_strong = (
+                curr_range > 0
+                and curr_body / curr_range > 0.55
+                and curr_body > atr * 0.8
+            )
 
-        # Fair Value Gap detection (simplified)
-        fvg_bullish = False
-        fvg_bearish = False
-        for i in range(-4, -1):
-            if abs(i) + 2 <= len(candles):
-                c1, c2, c3 = candles[i - 1], candles[i], candles[i + 1]
-                if c3.low > c1.high:  # Bullish FVG
-                    fvg_bullish = True
-                elif c3.high < c1.low:  # Bearish FVG
-                    fvg_bearish = True
+            if is_strong:
+                if curr.close > curr.open and prev.close < prev.open:
+                    # Last bearish candle before bullish impulse → bullish OB
+                    bullish_ob_count += 1
+                elif curr.close < curr.open and prev.close > prev.open:
+                    # Last bullish candle before bearish impulse → bearish OB
+                    bearish_ob_count += 1
 
-        # Liquidity sweep: price briefly breaks a level then reverses
-        prev_low = min(c.low for c in candles[-20:-5])
-        prev_high = max(c.high for c in candles[-20:-5])
-        sweep_low = any(c.low < prev_low for c in candles[-5:-1]) and current > prev_low
-        sweep_high = (
-            any(c.high > prev_high for c in candles[-5:-1]) and current < prev_high
-        )
+        meta["bullish_ob"] = bullish_ob_count > 0
+        meta["bearish_ob"] = bearish_ob_count > 0
 
-        # Score building
-        if range_contraction < 0.7:  # Accumulation detected
+        if bullish_ob_count > 0:
+            score += 0.25 + min(bullish_ob_count - 1, 2) * 0.05
             confidence += 0.1
-            if bullish_ob or fvg_bullish:
-                score += 0.35
-                confidence += 0.15
-            if bearish_ob or fvg_bearish:
-                score -= 0.35
-                confidence += 0.15
+        if bearish_ob_count > 0:
+            score -= 0.25 + min(bearish_ob_count - 1, 2) * 0.05
+            confidence += 0.1
+
+        # ── Fair Value Gap detection ──────────────────────────────
+        fvg_bullish_count = 0
+        fvg_bearish_count = 0
+        for i in range(2, min(len(candles), 20)):
+            c1 = candles[-(i + 1)]
+            c3 = candles[-(i - 1)]
+            # Bullish FVG: gap between c1.high and c3.low (c3.low > c1.high)
+            if c3.low > c1.high and (c3.low - c1.high) > atr * 0.1:
+                fvg_bullish_count += 1
+            # Bearish FVG: gap between c3.high and c1.low (c1.low > c3.high)
+            elif c1.low > c3.high and (c1.low - c3.high) > atr * 0.1:
+                fvg_bearish_count += 1
+
+        meta["fvg_bullish"] = fvg_bullish_count > 0
+        meta["fvg_bearish"] = fvg_bearish_count > 0
+
+        if fvg_bullish_count > 0:
+            score += 0.15 + min(fvg_bullish_count - 1, 3) * 0.03
+            confidence += 0.05
+        if fvg_bearish_count > 0:
+            score -= 0.15 + min(fvg_bearish_count - 1, 3) * 0.03
+            confidence += 0.05
+
+        # ── Liquidity sweep ───────────────────────────────────────
+        structure_window = candles[-25:-4]
+        if structure_window:
+            struct_low = min(c.low for c in structure_window)
+            struct_high = max(c.high for c in structure_window)
+            recent_5 = candles[-4:-1]
+
+            sweep_low = (
+                any(c.low < struct_low for c in recent_5) and current > struct_low
+            )
+            sweep_high = (
+                any(c.high > struct_high for c in recent_5) and current < struct_high
+            )
+        else:
+            sweep_low = sweep_high = False
+
+        meta["sweep_low"] = sweep_low
+        meta["sweep_high"] = sweep_high
 
         if sweep_low:
-            score += 0.3  # Liquidity grab below, expect reversal up
-            confidence += 0.1
+            score += 0.35  # Stop hunt below → expect reversal up
+            confidence += 0.12
         if sweep_high:
-            score -= 0.3  # Liquidity grab above, expect reversal down
-            confidence += 0.1
+            score -= 0.35  # Stop hunt above → expect reversal down
+            confidence += 0.12
 
-        if bullish_ob and not sweep_high:
-            score += 0.15
-        if bearish_ob and not sweep_low:
-            score -= 0.15
+        # ── Market structure: HH/HL vs LH/LL ─────────────────────
+        swing_highs = [candles[-i].high for i in range(1, min(len(candles), 20), 3)]
+        swing_lows = [candles[-i].low for i in range(1, min(len(candles), 20), 3)]
+
+        if len(swing_highs) >= 3:
+            hh = swing_highs[0] > swing_highs[1] > swing_highs[2]  # Higher highs
+            ll = swing_lows[0] < swing_lows[1] < swing_lows[2]  # Lower lows
+            hl = swing_lows[0] > swing_lows[1]  # Higher low (bullish)
+            lh = swing_highs[0] < swing_highs[1]  # Lower high (bearish)
+
+            if hh and hl:
+                score += 0.15
+                confidence += 0.05
+                meta["structure"] = "bullish"
+            elif ll and lh:
+                score -= 0.15
+                confidence += 0.05
+                meta["structure"] = "bearish"
+            else:
+                meta["structure"] = "mixed"
 
         score = max(-1.0, min(1.0, score))
         confidence = min(confidence, 0.95)
@@ -650,60 +754,94 @@ class SignalEngine:
             direction=direction,
             score=score,
             confidence=confidence,
-            metadata={
-                "range_contraction": round(range_contraction, 2),
-                "bullish_ob": bullish_ob,
-                "bearish_ob": bearish_ob,
-                "fvg_bullish": fvg_bullish,
-                "fvg_bearish": fvg_bearish,
-                "sweep_low": sweep_low,
-                "sweep_high": sweep_high,
-            },
+            metadata=meta,
         )
 
     def _analyze_sentiment_proxy(
         self, candles: List[OHLCV], closes: List[float]
     ) -> SourceSignal:
         """
-        Price-action based sentiment proxy.
-        Uses volume patterns and candle structure as sentiment indicators
-        when real sentiment data is unavailable.
+        Enhanced price-action sentiment proxy using:
+        - Volume Delta (buy vs sell pressure via candle close position)
+        - CVD-proxy (cumulative volume delta trend)
+        - Wick analysis (rejection pressure)
+        - Candle body ratio & streak
         """
         if len(candles) < 20:
             return SourceSignal(SignalSource.SENTIMENT, SignalDirection.NEUTRAL, 0, 0.3)
 
         score = 0.0
         confidence = 0.35
+        recent = candles[-15:]
+        cvd_trend: float = 0.0
+        avg_upper: float = 0.0
+        avg_lower: float = 0.0
 
-        # Buy/sell pressure from candle bodies
-        recent = candles[-10:]
-        bullish_candles = sum(1 for c in recent if c.close > c.open)
-        bearish_candles = len(recent) - bullish_candles
+        # ── Volume Delta proxy ────────────────────────────────────
+        # Estimate buy/sell volume by close position within candle range
+        # close near high → mostly buying; close near low → mostly selling
+        delta_values = []
+        for c in recent:
+            rng = c.high - c.low
+            if rng > 0:
+                buy_ratio = (c.close - c.low) / rng  # 0 = all sell, 1 = all buy
+                delta = (buy_ratio - 0.5) * 2 * c.volume  # -vol to +vol
+            else:
+                delta = 0.0
+            delta_values.append(delta)
 
-        if bullish_candles >= 7:
+        total_delta = sum(delta_values)
+        total_vol = sum(c.volume for c in recent)
+        norm_delta = total_delta / total_vol if total_vol > 0 else 0.0  # -1 to +1
+
+        if norm_delta > 0.2:
             score += 0.3
-            confidence += 0.1
-        elif bearish_candles >= 7:
+            confidence += 0.08
+        elif norm_delta > 0.1:
+            score += 0.15
+            confidence += 0.04
+        elif norm_delta < -0.2:
             score -= 0.3
-            confidence += 0.1
+            confidence += 0.08
+        elif norm_delta < -0.1:
+            score -= 0.15
+            confidence += 0.04
 
-        # Volume on up vs down candles
-        up_volume = sum(c.volume for c in recent if c.close >= c.open)
-        down_volume = sum(c.volume for c in recent if c.close < c.open)
-        total_vol = up_volume + down_volume
-
+        # ── CVD trend (last 5 vs previous 10) ────────────────────
+        cvd_recent = sum(delta_values[-5:])
+        cvd_older = sum(delta_values[-15:-5]) if len(delta_values) >= 15 else 0
         if total_vol > 0:
-            vol_ratio = up_volume / total_vol
-            if vol_ratio > 0.65:
-                score += 0.2
+            cvd_trend = (cvd_recent - cvd_older / 2) / total_vol
+            if cvd_trend > 0.1:
+                score += 0.15
                 confidence += 0.05
-            elif vol_ratio < 0.35:
-                score -= 0.2
+            elif cvd_trend < -0.1:
+                score -= 0.15
                 confidence += 0.05
 
-        # Consecutive candle direction (momentum of sentiment)
+        # ── Wick analysis (rejection pressure) ───────────────────
+        upper_wicks = []
+        lower_wicks = []
+        for c in recent:
+            rng = c.high - c.low
+            if rng > 0:
+                upper_wicks.append((c.high - max(c.open, c.close)) / rng)
+                lower_wicks.append((min(c.open, c.close) - c.low) / rng)
+
+        if upper_wicks and lower_wicks:
+            avg_upper = sum(upper_wicks) / len(upper_wicks)
+            avg_lower = sum(lower_wicks) / len(lower_wicks)
+            wick_diff = avg_lower - avg_upper  # positive = more lower wicks = bullish
+            if wick_diff > 0.1:
+                score += 0.1
+                confidence += 0.03
+            elif wick_diff < -0.1:
+                score -= 0.1
+                confidence += 0.03
+
+        # ── Candle body streak ────────────────────────────────────
         streak = 0
-        for c in reversed(recent):
+        for c in reversed(recent[-8:]):
             if c.close > c.open:
                 if streak >= 0:
                     streak += 1
@@ -716,11 +854,11 @@ class SignalEngine:
                     break
 
         if abs(streak) >= 4:
-            score += 0.15 * np.sign(streak)
-            confidence += 0.05
+            score += 0.1 * (1 if streak > 0 else -1)
+            confidence += 0.04
 
         score = max(-1.0, min(1.0, score))
-        confidence = min(confidence, 0.85)
+        confidence = min(confidence, 0.88)
 
         direction = (
             SignalDirection.LONG
@@ -736,10 +874,9 @@ class SignalEngine:
             score=score,
             confidence=confidence,
             metadata={
-                "bullish_ratio": round(bullish_candles / 10, 1),
-                "vol_up_ratio": round(
-                    up_volume / total_vol if total_vol > 0 else 0.5, 2
-                ),
+                "norm_delta": round(norm_delta, 3),
+                "cvd_trend": round(cvd_trend, 3),
+                "wick_diff": round(avg_lower - avg_upper, 3),
                 "streak": streak,
             },
         )
@@ -839,11 +976,24 @@ class SignalEngine:
             agreement_ratio = 0
             dominant = SignalDirection.NEUTRAL
 
-        # Base confidence from composite strength + agreement
-        base_confidence = min(abs(composite), 1.0) * 0.6 + agreement_ratio * 0.4
+        # Confidence = weighted average of per-source confidences (not synthetic)
+        weighted_conf = 0.0
+        for sig in signals:
+            w = weights.get(sig.source, 0.1)
+            weighted_conf += sig.confidence * w
+        base_confidence = weighted_conf / total_weight if total_weight > 0 else 0.0
 
-        # Direction from composite score
-        if abs(composite) < 0.1:
+        # Agreement bonus: unanimous sources get +10%, majority get +5%
+        if agreement_ratio == 1.0 and len(directions) >= 3:
+            base_confidence = min(base_confidence + 0.10, 0.95)
+        elif agreement_ratio >= 0.75:
+            base_confidence = min(base_confidence + 0.05, 0.95)
+        # Disagreement penalty: if sources are split, reduce confidence
+        elif agreement_ratio < 0.5:
+            base_confidence *= 0.85
+
+        # Direction from composite score — require stronger threshold to avoid noise
+        if abs(composite) < 0.12:
             direction = SignalDirection.NEUTRAL
         elif composite > 0:
             direction = SignalDirection.LONG
