@@ -591,8 +591,8 @@ def _build_response(symbol: str, interval: str, cached_signals: list) -> dict:
 
     # Stats
     wins   = [s for s in signals if s["outcome"] in ("tp1", "tp2")]
-    losses = [s for s in signals if s["outcome"] == "sl"]
-    closed = [s for s in signals if s["outcome"] != "open"]
+    losses = [s for s in signals if s["outcome"] in ("sl", "expired")]
+    closed = [s for s in signals if s["outcome"] not in ("open",)]
 
     equity = 100.0
     curve  = []
@@ -916,11 +916,12 @@ async def get_signal_performance(
             tp2_pct = abs(tp2  - entry) / entry * 100 * leverage
 
             # Outcome: scan next candles to see what was hit first
+            # 168 = 7 days of 1h candles — enough for most trades to resolve
             outcome     = "open"
             exit_price  = None
             exit_candle = None
             pnl_pct     = 0.0
-            max_candles = min(50, len(df) - i - 1)
+            max_candles = min(168, len(df) - i - 1)
 
             for j in range(1, max_candles + 1):
                 future = df.iloc[i + j]
@@ -948,10 +949,20 @@ async def get_signal_performance(
                         pnl_pct = tp1_pct; break
 
             if outcome == "open":
-                # Mark-to-market on last candle
-                last_close = float(df.iloc[min(i + max_candles, len(df)-1)]["close"])
-                pnl_pct = ((last_close - entry) / entry * 100) if sig_type == "long" \
-                          else ((entry - last_close) / entry * 100)
+                # If 72+ candles passed (3 days on 1h), expire the signal
+                candles_elapsed = len(df) - i - 1
+                if candles_elapsed >= 72:
+                    outcome = "expired"
+                    last_close = float(df.iloc[min(i + 72, len(df) - 1)]["close"])
+                    pnl_pct = ((last_close - entry) / entry * 100) if sig_type == "long" \
+                              else ((entry - last_close) / entry * 100)
+                    pnl_pct *= leverage
+                else:
+                    # Mark-to-market on latest candle
+                    last_close = float(df.iloc[min(i + max_candles, len(df)-1)]["close"])
+                    pnl_pct = ((last_close - entry) / entry * 100) if sig_type == "long" \
+                              else ((entry - last_close) / entry * 100)
+                    pnl_pct *= leverage
 
             signals.append({
                 "id":               len(signals) + 1,
@@ -1014,7 +1025,7 @@ async def get_signal_performance(
         equity = 100.0
         curve  = []
         wins   = [s for s in signals if s["outcome"] in ("tp1", "tp2")]
-        losses = [s for s in signals if s["outcome"] == "sl"]
+        losses = [s for s in signals if s["outcome"] in ("sl", "expired")]
 
         for s in signals:
             equity += equity * s["pnl_pct"] / 100
